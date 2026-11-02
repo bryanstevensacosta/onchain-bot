@@ -81,6 +81,21 @@ describe('TemplateRendererService fdv-ath keys (plan todo 16)', () => {
     );
   });
 
+  it('ATH age comes from fdvAthAt, NOT from the token/pair age (two clocks)', () => {
+    // T2(a) pin: the daily candle only resolves the DAY, so the bracket
+    // is the ATH stamp's age — never the token age (pairCreatedAt proxy).
+    // Token created 1h ago, ATH set 9d ago: `9d` vs `1h` in one render.
+    const pairCreatedAt = new Date(NOW - 60 * 60 * 1000).toISOString();
+    const token = baseToken({
+      fdvAthUsd: 5600,
+      fdvAthAt: ATH_AT,
+      pairCreatedAt,
+    });
+    expect(render('ATH {{fdvAthAgo}} / token {{age}}', token)).toBe(
+      'ATH 9d / token 1h',
+    );
+  });
+
   it('renders fdvAth money-compact with todo-13 policy, 1-dec re-pin todo 64 (no $)', () => {
     const token = baseToken({
       fdvUsd: 5100,

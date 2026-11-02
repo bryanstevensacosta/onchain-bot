@@ -1285,12 +1285,21 @@ de día** (el `[1d]` del bracket se calcula contra el día calendario del pico).
   **173 suites / 1501 tests green**, `tsc --noEmit` limpio. Docs:
   `apps/market-data/AGENTS.md` §VOLUME 24H SEMANTICS + `CHANGELOG.md`
   `[Unreleased]`.
-- **T2 — decisión tomada, sin código todavía.** Opción (a). El sub-caso
-  "re-semilla cuando el FDV vivo supere el ATH sembrado" sigue abierto:
-  por defecto se acepta explícitamente que un ATH temprano es **permanente**
-  (la re-semilla no es implementable con la llamada actual y "hoy es
-  imposible" según §10.20.7); si el owner quiere re-semilla, es una lane
-  aparte.
+- **T2 — CERRADO (decisión + specs + docs; cero cambio de código).**
+  Opción (a), granularidad de día aceptada: `fdvAthAt` queda en la
+  apertura de la vela del pico (o en el clamp a la creación del pool
+  cuando el bucket la precede), nunca una hora intradía inventada. **No
+  hace falta re-semilla:** la primera muestra viva que supere la semilla
+  se persiste como fila `ready` normal y `findFdvAth` ya maxea sobre
+  ella; el clamp servido (`at = now`, historial intacto) solo cubre el
+  minuto en vuelo. Matiz honesto: la FILA sembrada es permanente (nunca
+  se reescribe); el ATH **servido** no lo es (max-only, jamás se baja).
+  Añadido el pin "dos relojes" en dexter
+  (`template-renderer-fdv-ath.spec.ts`): `{{fdvAthAgo}}` sale de
+  `fdvAthAt`, jamás de `pairCreatedAt`/edad del token (token de 1 h con
+  ATH de 9 d renderiza `9d`, no `1h`). Silencio con `fdvAthAt = null`
+  ya estaba spec-pinned. Documentado en `apps/market-data/AGENTS.md`
+  §ONE-SHOT HISTORICAL FDV-ATH SEED (nuevo bullet T2 DECISION).
 - **T1 / T4 / T5 / T6 — abiertas, sin tocar.** T1 (instrumentación
   `requestId` + requested-vs-served + `asOf` por campo) comparte entregable
   con T4; T4 arranca con la opción barata `staleBadge` salvo que el owner

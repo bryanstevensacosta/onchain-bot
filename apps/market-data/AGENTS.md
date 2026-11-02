@@ -2485,6 +2485,24 @@ real ATH. Attribution: **on-chain data provided by GeckoTerminal**
   memo TTL, timeout retry, clamp, SWR) + `geckoterminal-ohlcv-day.spec.ts`
   (9: params/timeout/404/429 headerless/5xx) + `address-snapshot-fdv-ath.spec.ts`
   (marker pins). Evidence: `.omo/evidence/task-fe-ath-seed.log`.
+- **T2 DECISION (rick-compact-card §10.20.7, owner 2026-11-02):
+  DAY GRANULARITY ACCEPTED — no re-seed lane.** The daily candle cannot
+  carry the intraday peak time, so `fdvAthAt` stays the peak candle's
+  OPEN (or the pool-creation clamp when the bucket predates the pool) —
+  never a fabricated intraday timestamp. This is the pinned contract,
+  not a pending bug. Two consequences, both deliberate:
+  (i) the rendered bracket (`{{fdvAthAgo}}`) is the ATH stamp's age and
+  is NEVER the token/pair age — a token created 1h ago with a 9d-old ATH
+  renders `9d`, pinned in dexter
+  `template-renderer-fdv-ath.spec.ts` ("two clocks");
+  (ii) an early seeded ATH is superseded NATURALLY, so no re-seed is
+  needed: the first live sample above it is persisted by the normal
+  ready-row write and `findFdvAth` then maxes over it; the served clamp
+  covers only the in-flight minute (`at = now`, history never
+  rewritten). A live FDV that exceeds the seed and later falls leaves
+  the higher persisted sample as the ATH — max-only, never lowered.
+  `fdvAthAt = null` remains the honest silence path (renderer emits
+  `""`; dexter spec-pinned), reserved for rows with no history.
 
 ## GECKO POOL MARKET FIELDS + LAUNCHPAD HINT (todo 72, 2026-10-21) — harvest the pick, zero extra calls
 
