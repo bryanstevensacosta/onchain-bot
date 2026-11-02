@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`volume24hUsd` was a bucket-sum, not `volume.h24` (2026-11-02,
+  rick-compact-card §10.20.7 T3):** both DexScreener mappers
+  (`toPairSummary` in `dexscreener.service.ts` and
+  `toSummaryFromTripwire` in `discovery-cache.service.ts`) summed
+  `h24 + h6 + h1 + m5`, overstating the card. Reference DOGEOWEEN
+  capture: `h24` 365.1 served as 382.12. `volume24h` is now raw
+  `pair.volume.h24` only (`number | null`: absent/non-finite → `null`,
+  a real `0` survives), with a verbatim-fixture spec
+  (`dexscreener-volume-h24.spec.ts`) that fails if the sum returns.
+  `volume1hUsd`/`priceChange1h`/txns buckets are unchanged; consumers
+  (`toNumber(best.volume24h)`) already tolerate `null`. Suite
+  173/1501 green, `tsc --noEmit` clean.
+
 - **`5M` row was unreachable in production — the fast path served the
   only class that populates it (2026-10-30):** the four 5-minute fields
   had exactly ONE writer, the `dexscreener` quote fetcher (slow

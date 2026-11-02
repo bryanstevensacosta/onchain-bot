@@ -477,7 +477,16 @@ export function selectPumpfunPairForSlug(
 }
 
 function toPairSummary(pair: DexScreenerPair): DexScreenerPairSummary {
-  const vol24h = Object.values(pair.volume).reduce((sum, v) => sum + v, 0);
+  // 24-hour volume: raw `pair.volume.h24` ONLY (rick-compact-card
+  // §10.20.7 T3). The old bucket-sum (h24+h6+h1+m5) overstated the
+  // card — DOGEOWEEN: 365.1 raw vs 382.12 summed. Absent/non-finite
+  // → null (never 0); a real 0 survives. Parity with
+  // `toSummaryFromTripwire`.
+  const h24Volume = pair.volume?.['h24'];
+  const vol24h =
+    typeof h24Volume === 'number' && Number.isFinite(h24Volume)
+      ? h24Volume
+      : null;
   const txns24h = pair.txns?.h24 ?? { buys: 0, sells: 0 };
   // 1-hour + 5-minute buckets (dexter `1H` / `5M` rows): pair-level
   // values carried verbatim. Absent/non-finite → null (never 0; a real

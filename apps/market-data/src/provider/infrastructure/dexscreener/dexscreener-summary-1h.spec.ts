@@ -12,8 +12,9 @@ import { DiscoveryCacheRepository } from 'snapshot/infrastructure/discovery-cach
  * BOTH mappers must stay byte-parity: `toPairSummary` in
  * `dexscreener.service.ts` and `toSummaryFromTripwire` in
  * `discovery-cache.service.ts`. Pair-level only — `volume.h1` and
- * `priceChange.h1` are NOT summed with other buckets (the pre-existing
- * `volume24h` bucket-sum oddity is deliberately untouched). Honesty
+ * `priceChange.h1` are NOT summed with other buckets. `volume24h` is
+ * raw `pair.volume.h24` only (T3, §10.20.7): the old bucket-sum is
+ * gone and `volume.h1` below must never be added to it. Honesty
  * rules pinned here: absent/non-finite → `null` (never `0`), a real
  * `0` survives as `0`, and a partial/non-finite `txns.h1` nulls the
  * WHOLE object (never a `{buys:0,sells:0}` default — absence must
@@ -82,10 +83,10 @@ describe.each(MAPPERS)('DexScreenerSummary 1h bucket — %s', (_name, map) => {
     expect(summary.volume1hUsd).toBe(12.5);
     expect(summary.priceChange1h).toBe(-0.25);
     expect(summary.txns1h).toEqual({ buys: 7, sells: 3 });
-    // Untouched neighbors (the 24h bucket sum/mapping keeps its
-    // pre-existing behavior: `volume24h` sums EVERY bucket present,
-    // including h1 — the documented oddity stays as-is).
-    expect(summary.volume24h).toBe(1012.5);
+    // Neighbor pin (T3): `volume24h` is raw `volume.h24` only — the
+    // 12.5 of `volume.h1` must NOT be added (1012.5 was the old
+    // bucket-sum).
+    expect(summary.volume24h).toBe(1000);
     expect(summary.priceChange24h).toBe(2.5);
     expect(summary.txns24h).toEqual({ buys: 10, sells: 5 });
   });

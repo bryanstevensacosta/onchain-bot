@@ -3063,3 +3063,21 @@ quoteMint; progressPercent }` — `onCurve` is the LITERAL `true`
 `gateway-market-data-snapshot.spec.ts` with an EXACT sorted 47-key array,
 so an accidental widening of this surface (or of the batch surface)
 fails the suite.
+
+## VOLUME 24H SEMANTICS (rick-compact-card §10.20.7 T3, 2026-11-02) — raw `volume.h24` only
+
+`DexScreenerPairSummary.volume24h` is `number | null` and carries the
+pair-level `pair.volume.h24` VERBATIM. The old bucket-sum
+(`h24 + h6 + h1 + m5`) is gone: it overstated every card (DOGEOWEEN
+`4knP…pump`: 365.1 raw vs 382.12 summed — exactly the delta against
+Rick's card). Absent/non-finite `h24` → `null` (never `0`); a real `0`
+survives. BOTH mappers apply the same guard and stay byte-parity:
+`toPairSummary` (`provider/infrastructure/dexscreener/dexscreener.service.ts`)
+and `toSummaryFromTripwire` (`snapshot/application/discovery-cache.service.ts`).
+Downstream is unchanged: the dexscreener quote fetcher feeds
+`volume24hUsd` through `toNumber(best.volume24h)`, so `null` propagates
+as N/A instead of a fabricated number. Regression pin:
+`dexscreener-volume-h24.spec.ts` uses the verbatim DOGEOWEEN pair and
+fails if any bucket is added back, if an h24-less pair resolves a sum,
+or if the two mappers diverge. `volume1hUsd` / `priceChange1h` / the
+1h+5m txns buckets are untouched (pair-level raw, own honesty rules).

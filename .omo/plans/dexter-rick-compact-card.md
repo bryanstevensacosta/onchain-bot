@@ -1263,3 +1263,39 @@ Cuatro lanes/capturas tumbaron inferencias previas. Se conserva el rastro para q
 - **Ronda 2 (revisión adversarial + verificación mecánica de citas):** retiró "la tarjeta no salió de staging" (el replay de `bondingCurve` ≤10 min y el `token` echo del preview pueden renderizar sin serve ni persistencia); retiró "`[38m]` = clamp de la semilla" como explicación del valor; retiró la precisión sub-minuto de `FDV 6.8K`; corrigió `buildAhSeedRow → buildFdvAthSeedRow`, el clamp (guard de cuatro condiciones), las líneas de `findFdvAth`, el mapeo wire y `launchpad` "tres → cuatro productores + caché".
 - **Ronda 3 (2026-11-01, resolución de entorno):** la tarjeta es del **stack local**, no de staging (§10.20.3); `Vol` **sí** tiene fuente (suma de buckets, T3) y `ATH` **sí** tiene fuente (muestra viva del 12:03:26 en un historial en memoria, T2); **retirado** que el sufijo `.001` sea la firma de la semilla (una semilla de este mint se anclaría en `11:59:39.001`); la captura `6.8K / 2 / [38m] / 11.5%` queda fuera de alcance; el `5M` deja de ser delta en la captura de hoy (bucket m5 = 0 en ambos) y pasa a divergencia latente documentada.
 - **Ronda 4 (2026-11-01, triple revisión read-only: docs + citas + adversarial):** (1) **aritmética** corregida a la supply real (`3,685.27` / `33,560.59`; las cifras `3,688` / `33,587.95` asumían `1e9`); (2) retirado "siete campos independientes" — son seis campos y **tres señales** correlacionadas, sin prueba de exclusividad; (3) retirado el absoluto "no existe fila de cadena" → "no aparece en el ejemplo documentado" (los docs no cubren todo layout corto); (4) `findFdvAth` **no** filtra `status` ni ventana (los 90 d son del janitor) y `save()` sella en `:73`; (5) retirado "esa fila no existe en local" — el máximo no prueba ausencia de semilla; (6) `formatPercentText` **redondea**, no trunca; (7) `renderMarketWindowRow` es `:567-590` (silencio `:578-580`), no `:908-946`; (8) la doc del `5M` es inferencia desde `1H:` y el precio del quote no está en el par de DexScreener; (9) `x-cache: MISS` es la caché de borde, no la de snapshot de 30 s; (10) el live editor **sí** pinta `Partial data`/`Stale data` (el texto del body no); (11) `🔥` y la supresión de la fila de cadena pasan a **recomendación** sujeta a confirmación del owner.
+
+### 10.20.12 Implementación (2026-11-02) — owner aprobó el bloque T1–T6; T3 cerrado
+
+Decisión del owner (2026-11-02): abrir el **bloque T1–T6 completo**, orden
+sugerido T3 → T2 → T1 → T6 → T5 → T4, y T2 con la opción **(a) granularidad
+de día** (el `[1d]` del bracket se calcula contra el día calendario del pico).
+
+- **T3 — CERRADO (código + specs).** `volume24h` pasa a ser
+  `pair.volume.h24` crudo en LOS DOS mappers (`toPairSummary` en
+  `dexscreener.service.ts` y `toSummaryFromTripwire` en
+  `discovery-cache.service.ts`); el tipo pasa a `number | null`
+  (ausente/no finito → `null`, un `0` real sobrevive). Se reescribieron los
+  dos pins deliberados (`dexscreener.types.ts` y el assert `1012.5` de
+  `dexscreener-summary-1h.spec.ts`, ahora `1000`). Nuevo spec de regresión
+  `dexscreener-volume-h24.spec.ts` con el par DOGEOWEEN **verbatim**
+  (`h24 365.1`, suma `382.12`): falla si vuelve la suma, si un par sin `h24`
+  resuelve suma, o si los mappers divergen. Consumidores sin cambio
+  (`toNumber(best.volume24h)` ya toleraba `null`; body `{{volume24hUsd}}` y
+  `message-formatter.ts:426` intactos). Evidencia: `apps/market-data`
+  **173 suites / 1501 tests green**, `tsc --noEmit` limpio. Docs:
+  `apps/market-data/AGENTS.md` §VOLUME 24H SEMANTICS + `CHANGELOG.md`
+  `[Unreleased]`.
+- **T2 — decisión tomada, sin código todavía.** Opción (a). El sub-caso
+  "re-semilla cuando el FDV vivo supere el ATH sembrado" sigue abierto:
+  por defecto se acepta explícitamente que un ATH temprano es **permanente**
+  (la re-semilla no es implementable con la llamada actual y "hoy es
+  imposible" según §10.20.7); si el owner quiere re-semilla, es una lane
+  aparte.
+- **T1 / T4 / T5 / T6 — abiertas, sin tocar.** T1 (instrumentación
+  `requestId` + requested-vs-served + `asOf` por campo) comparte entregable
+  con T4; T4 arranca con la opción barata `staleBadge` salvo que el owner
+  pida `asOf` por campo en el render. T5/T6 se abordan juntos (misma
+  superficie: resolución `launchpad/venue/pairCreatedAt/bondingCurve` +
+  caché de 30 s), T6 diagnóstico-primero.
+- **Sin commitear al momento de escribir esta sección:** T3 queda en el
+  working tree hasta el commit de la lane.

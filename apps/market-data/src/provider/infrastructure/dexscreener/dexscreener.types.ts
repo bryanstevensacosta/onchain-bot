@@ -155,11 +155,19 @@ export interface DexScreenerPairSummary {
   readonly priceUsd: string | null;
   readonly priceNative: string;
   readonly liquidityUsd: number | null;
-  readonly volume24h: number;
+  /**
+   * Pair-level 24-hour volume in USD: raw `pair.volume.h24` ONLY
+   * (rick-compact-card §10.20.7 T3). Never the h24+h6+h1+m5 sum — the
+   * old bucket-sum overstated the card (DOGEOWEEN: 365.1 raw vs
+   * 382.12 summed). Absent/non-finite → `null` (never `0`); a real
+   * `0` survives. Both mappers apply the same guard — byte-parity
+   * pinned.
+   */
+  readonly volume24h: number | null;
   /**
    * Pair-level 1-hour volume in USD (dexter `1H` row): raw
-   * `pair.volume.h1`, NEVER summed with other buckets (the
-   * pre-existing `volume24h` bucket-sum semantics stay untouched).
+   * `pair.volume.h1`, NEVER summed with other buckets (the sibling
+   * `volume24h` is raw `pair.volume.h24` only).
    * Absent/non-finite → `null` (never `0`); a real `0` survives.
    * Both mappers (`toPairSummary` in `dexscreener.service.ts` and
    * `toSummaryFromTripwire` in `discovery-cache.service.ts`) apply
