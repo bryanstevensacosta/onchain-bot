@@ -270,6 +270,13 @@ const PLACEHOLDER_META: Record<string, Omit<PlaceholderDescriptor, 'key'>> = {
     description:
       'Holders top-5 row lowered after a BLANK line: per-holder % at 1 decimal (trailing zero kept) each in its own code span, joined by ⋅, then the top-10 total in brackets (also monospaced). Empty on any gap/malformed input (never N/A, never a partial row).',
   },
+  staleBadge: {
+    type: 'derived',
+    nullable: true,
+    example: ' 🕰️ stale 40m',
+    description:
+      'Staleness indicator (plan dexter-rick-compact-card §10.20.7 T4): empty on a fresh serve, otherwise the replayed row age as a compact badge that owns its leading space. Ages at render time from staleAsOf; never claims an age when none is recoverable (renders the bare badge).',
+  },
   timeframe: { type: 'string', nullable: true, example: '5m' },
   botStartUrl: {
     type: 'url',
@@ -288,8 +295,8 @@ export interface PlaceholdersView {
 /**
  * Placeholder catalog (`GET /api/dexter/placeholders/:command`).
  *
- * Metadata-only read of the closed registry vocabulary: 61 keys for
- * `ca|x|z|bare`, 62 for `c|cc` (`timeframe` ONLY there). No
+ * Metadata-only read of the closed registry vocabulary: 62 keys for
+ * `ca|x|z|bare`, 63 for `c|cc` (`timeframe` ONLY there). No
  * persistence, no pipeline, no sends. Unknown command → 404.
  *
  * v1 sin auth como /dexter/token — same unauthenticated regime as the

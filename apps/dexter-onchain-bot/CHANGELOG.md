@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`staleBadge` — a replayed card can no longer look live (2026-11-03,
+  rick-compact-card §10.20.7 T4):** `stale`/`staleAsOf`/`staleAgeMs` were
+  already on `ResolvedToken` (todo 19b1) but nothing rendered them. New
+  derived key on every command: `""` on fresh serves (byte-identical
+  body), `" 🕰️ stale 40m"` on a replay. The age is render-clock from
+  `staleAsOf` via the shared `formatCompactAgeText`, `staleAgeMs` is the
+  fallback when that ISO is unparseable, and the bare `" 🕰️ stale"` is
+  the last resort — never an invented age. Catalog grows to 62 keys
+  (`ca|x|z|bare`) / 63 (`c|cc`) plus its controller META entry. Spec
+  `template-renderer-stale-badge.spec.ts` (10). Suite 88/1078 green.
+
 ### Fixed
 
 - **`market5mRow` / `marketRow` glued the window row to the previous

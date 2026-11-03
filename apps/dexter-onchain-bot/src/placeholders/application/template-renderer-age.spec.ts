@@ -124,10 +124,10 @@ describe('TemplateRendererService age key (plan todo 63)', () => {
     ).toBe('Age: ');
   });
 
-  it('catalog contract reflects the new key (61 keys, 62 with timeframe)', () => {
-    expect(placeholdersFor('ca')).toHaveLength(61);
-    expect(placeholdersFor('z')).toHaveLength(61);
-    expect(placeholdersFor('c')).toHaveLength(62);
-    expect(placeholdersFor('cc')).toHaveLength(62);
+  it('catalog contract reflects the new key (62 keys, 63 with timeframe)', () => {
+    expect(placeholdersFor('ca')).toHaveLength(62);
+    expect(placeholdersFor('z')).toHaveLength(62);
+    expect(placeholdersFor('c')).toHaveLength(63);
+    expect(placeholdersFor('cc')).toHaveLength(63);
   });
 });

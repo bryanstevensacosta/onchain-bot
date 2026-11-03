@@ -1300,11 +1300,47 @@ de día** (el `[1d]` del bracket se calcula contra el día calendario del pico).
   ATH de 9 d renderiza `9d`, no `1h`). Silencio con `fdvAthAt = null`
   ya estaba spec-pinned. Documentado en `apps/market-data/AGENTS.md`
   §ONE-SHOT HISTORICAL FDV-ATH SEED (nuevo bullet T2 DECISION).
-- **T1 / T4 / T5 / T6 — abiertas, sin tocar.** T1 (instrumentación
-  `requestId` + requested-vs-served + `asOf` por campo) comparte entregable
-  con T4; T4 arranca con la opción barata `staleBadge` salvo que el owner
-  pida `asOf` por campo en el render. T5/T6 se abordan juntos (misma
-  superficie: resolución `launchpad/venue/pairCreatedAt/bondingCurve` +
-  caché de 30 s), T6 diagnóstico-primero.
-- **Sin commitear al momento de escribir esta sección:** T3 queda en el
-  working tree hasta el commit de la lane.
+- **T1 — CERRADO (instrumentación; cero cambio de wire).** `requestId`
+  (`r<base36-ms>-<8 hex>`) + **requested vs served key** (`requested=<valor
+recibido>`, `served=<AddressIdVo.key>` normalizado: `4knP…pump` →
+  `solana:4knp…pump`, la clase de bug del todo 68 hecha visible) + **`asOf`
+  por campo** en las CUATRO líneas existentes (`swr-now`, `existence-gate`,
+  `served=fast`, `served=fanout`). El `asOf` es UN entregable compartido con
+  T4 y vive en `snapshot/domain/snapshot-serve-audit.ts` (puro, sin relojes
+  propios: `servedAt` lo pasa el llamador). Tres relojes, jamás fundidos:
+  (i) `servedAt` = reloj del serve para los valores vivos de esta petición
+  (`launchpad`/`venue`/`pairCreatedAt`/`honeypot`, que NO se persisten);
+  (ii) `replayedAt` = `staleAsOf` de la fila replicada, para todo campo
+  persistido (`SNAPSHOT_QUOTE_FIELDS`) y para `bondingCurve` (vive en
+  `snapshot_history.quote` desde 2026-10-30); (iii) `fdvAth` = su propio
+  `at` (la ÚNICA fila que puede ser 9 d vieja en un serve fresco). Un campo
+  aparece SOLO si el snapshot lo trae (`null`/`NaN`/`''`/`[]` se omiten —
+  nunca se estampa un no-valor), así que una tarjeta `invalid` emite
+  `asOf={}`: nada se midió. Serialización estable y sin espacios
+  (`asOf={fdvUsd:…,priceUsd:…}`) para diffear log contra captura; el valor
+  `requested` se sanea (espacios plegados, 128 chars) para que una entrada
+  hostil no parta la línea. Evidencia: `snapshot-serve-audit.spec.ts` (15)
+  - `address-snapshot-serve-audit.spec.ts` (6, las cuatro rutas reales con
+    todos los adapters stubbeados) — `apps/market-data` **175 suites / 1522
+    tests green**, `tsc --noEmit` limpio, eslint limpio.
+- **T4 — CERRADO (opción barata `staleBadge`).** El plumbing ya existía
+  (`scan-pipeline.port.ts:215-234` → `stale`/`staleAsOf`/`staleAgeMs`);
+  faltaba la key + el render. Nuevo derivado `staleBadge` en TODOS los
+  comandos: `""` en serve fresco (`stale !== true`, body byte-idéntico),
+  `" 🕰️ stale 40m"` en un replay. Reloj de RENDER desde `staleAsOf` (misma
+  familia que `age`/`fdvAthAgo`, congelarlo queda fuera de alcance);
+  `staleAgeMs` es solo el fallback cuando `staleAsOf` no parsea, y sin
+  ninguno de los dos emite `" 🕰️ stale"` (el bit solo, sin inventar edad).
+  La key posee su espacio inicial (precedente `ageSuffix`/`venueSuffix`) y
+  no necesita escapes (emoji + `40m`). Catálogo 62/63 keys; META del
+  controller añadido. Evidencia: `template-renderer-stale-badge.spec.ts`
+  (10) + counts de catálogo actualizados — dexter **88 suites / 1078 tests
+  green**. El body sigue siendo del owner: pegar `{{staleBadge}}` al final
+  de la línea de FDV (o donde el owner prefiera) es su edición.
+- **T5 / T6 — abiertas, sin tocar.** Se abordan juntos (misma superficie:
+  resolución `launchpad/venue/pairCreatedAt/bondingCurve` + caché de 30 s),
+  T6 diagnóstico-primero.
+- **Estado git:** T3 = `6280e0be`, T2 = `0eb3bebe` (ambos commiteados en
+  `dev`, sin push); T1+T4 commiteados en la lane siguiente. El push a `dev`
+  espera a que el bloque T1–T6 cierre completo (cada push dispara deploy de
+  staging).

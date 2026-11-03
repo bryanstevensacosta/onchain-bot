@@ -795,6 +795,18 @@ pending for … — retry shortly`). `MARKET_DATA_TIMEOUT_MS` default
   any kind on this path (no cron/queue/timer/fire-and-forget) —
   the next request retries providers naturally.
 
+  RENDER (rick-compact-card §10.20.7 T4, 2026-11-03): the trio was
+  already plumbed but nothing rendered it, so a 40-minute replay looked
+  byte-identical to a live card. Derived key `staleBadge` on EVERY
+  command: `""` on fresh (`stale !== true` — body byte-identical),
+  otherwise `" 🕰️ stale " + compact age`. The age comes from
+  `staleAsOf` through the shared `formatCompactAgeText` (render clock,
+  same family as `age`/`fdvAthAgo`); `staleAgeMs` is only the fallback
+  when `staleAsOf` is unparseable, and with neither the key emits the
+  bare `" 🕰️ stale"` — never an invented age. The key owns its leading
+  space (suffix precedent) and needs no V2 escapes. Catalog 62 keys
+  (`ca|x|z|bare`) / 63 (`c|cc`); body placement stays the owner's edit.
+
 - Identity provenance (plan todo 39): market-data tags every quote
   `identityProvenance` (`'market'` = providers/discovery pair side,
   `'metadata'` = on-chain Metaplex PDA as post-merge last resort,

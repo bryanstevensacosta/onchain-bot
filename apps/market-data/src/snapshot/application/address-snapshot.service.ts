@@ -27,6 +27,12 @@ import {
   type QuoteFetcher,
   type SnapshotQuote,
 } from '../domain/snapshot-quote.types';
+import {
+  buildServeAsOf,
+  formatServeAsOf,
+  newServeRequestId,
+  sanitizeAuditValue,
+} from '../domain/snapshot-serve-audit';
 import { SnapshotAggregatorService } from 'aggregators/application/snapshot-aggregator.service';
 import type { AggregationOutcome } from 'aggregators/application/snapshot-aggregator.service';
 import { AggregationPolicyPort } from 'aggregators/domain/aggregation-policy.port';
@@ -1409,6 +1415,11 @@ export class AddressSnapshotService {
     const startedAt = performance.now();
     const { knownId, inputValue, cacheKey, kind, id, supporting, kindMs } =
       args;
+    // Serve audit (`rick-compact-card` §10.20.7 T1): ONE id per serve,
+    // printed on each of the four existing lines so a capture can be
+    // reconstructed from logs alone.
+    const requestId = newServeRequestId();
+    const requestedLabel = sanitizeAuditValue(inputValue);
     if (this.cache) {
       const cached = await this.cache.get<AddressSnapshot>(cacheKey);
       if (cached !== null) {
@@ -1447,6 +1458,15 @@ export class AddressSnapshotService {
       this.logger.log(
         `swr-now chain=${knownId} ageMs=${roundMs(swr.staleAgeMs)} ` +
           `swrMs=${swrMs} refresh=${refresh} ` +
+          `req=${requestId} requested=${requestedLabel} ` +
+          `served=${sanitizeAuditValue(swr.key)} ` +
+          `asOf=${formatServeAsOf(
+            buildServeAsOf({
+              snapshot: swr,
+              servedAt: new Date().toISOString(),
+              replayedAt: swr.staleAsOf,
+            }),
+          )} ` +
           `totalMs=${Math.round(performance.now() - startedAt)}`,
       );
       return swr;
@@ -1469,6 +1489,14 @@ export class AddressSnapshotService {
       await this.persistInvalid(invalid, cacheKey);
       this.logger.log(
         `existence-gate chain=${knownId} verdict=missing existenceMs=${existenceMs} ` +
+          `req=${requestId} requested=${requestedLabel} ` +
+          `served=${sanitizeAuditValue(invalid.key)} ` +
+          `asOf=${formatServeAsOf(
+            buildServeAsOf({
+              snapshot: invalid,
+              servedAt: new Date().toISOString(),
+            }),
+          )} ` +
           `kindMs=${kindMs} totalMs=${Math.round(performance.now() - startedAt)}`,
       );
       return invalid;
@@ -1547,6 +1575,14 @@ export class AddressSnapshotService {
           `breakerSkipped=${prepared.breakerSkipped.length} ` +
           `governorShed=${prepared.shedCount} ` +
           `existence=${existenceLabel} existenceMs=${existenceMs} ` +
+          `req=${requestId} requested=${requestedLabel} ` +
+          `served=${sanitizeAuditValue(built.snapshot.key)} ` +
+          `asOf=${formatServeAsOf(
+            buildServeAsOf({
+              snapshot: built.snapshot,
+              servedAt: new Date().toISOString(),
+            }),
+          )} ` +
           `totalMs=${Math.round(performance.now() - startedAt)}`,
       );
       this.compareToleranceInBackground(
@@ -1597,6 +1633,14 @@ export class AddressSnapshotService {
         `breakerSkipped=${prepared.breakerSkipped.length} ` +
         `governorShed=${prepared.shedCount} ` +
         `existence=${existenceLabel} existenceMs=${existenceMs} ` +
+        `req=${requestId} requested=${requestedLabel} ` +
+        `served=${sanitizeAuditValue(built.snapshot.key)} ` +
+        `asOf=${formatServeAsOf(
+          buildServeAsOf({
+            snapshot: built.snapshot,
+            servedAt: new Date().toISOString(),
+          }),
+        )} ` +
         `totalMs=${Math.round(performance.now() - startedAt)}`,
     );
     return built.snapshot;

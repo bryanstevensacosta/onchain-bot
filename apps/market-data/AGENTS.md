@@ -3099,3 +3099,33 @@ as N/A instead of a fabricated number. Regression pin:
 fails if any bucket is added back, if an h24-less pair resolves a sum,
 or if the two mappers diverge. `volume1hUsd` / `priceChange1h` / the
 1h+5m txns buckets are untouched (pair-level raw, own honesty rules).
+
+## SERVE AUDIT (rick-compact-card §10.20.7 T1, 2026-11-03) — requestId + requested/served + per-field asOf
+
+`snapshot/domain/snapshot-serve-audit.ts` (pure) answers "explain every
+served value from the log alone" with ZERO wire change. It renders onto
+the FOUR existing serve lines only (`swr-now`, `existence-gate`,
+`served=fast`, `served=fanout`): `req=` (one id per serve,
+`r<base36-ms>-<8 hex>`), `requested=` (the caller's value, sanitized:
+whitespace folded, 128-char cap), `served=` (the normalized
+`AddressIdVo.key`, so a case mismatch is visible: `4knP…pump` →
+`solana:4knp…pump`), and `asOf={field:ISO,…}` (sorted, space-free).
+
+THREE clocks, never merged:
+
+- `servedAt` — the serve clock. Every value fetched by THIS request,
+  plus the live-only fields that are never persisted (`launchpad`,
+  `venue`, `pairCreatedAt`, `honeypot`).
+- `replayedAt` — `staleAsOf` of the row a replay served. Every field in
+  `SNAPSHOT_QUOTE_FIELDS` AND `bondingCurve` (persisted inside
+  `snapshot_history.quote` since 2026-10-30).
+- `fdvAth` — its own `at`. The ONE value that can be 9 days old on a
+  fresh serve; never stamped with the serve clock.
+
+HONESTY: a field is listed only when the snapshot carries a value
+(`null`/`NaN`/`''`/`[]` are omitted — never a stamped non-value), so an
+`invalid` card emits `asOf={}`. `0` IS a value. Specs:
+`snapshot-serve-audit.spec.ts` (clock math, sanitation, formatting) +
+`address-snapshot-serve-audit.spec.ts` (the four real paths, all
+adapters stubbed, including an ATH whose stamp differs from the serve).
+Suite 175/1522 green.

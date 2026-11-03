@@ -1138,6 +1138,35 @@ export class TemplateRendererService {
         if (age === '') return '';
         return ` ⋅ Age: \`${age}\``;
       }
+      case 'staleBadge': {
+        // Staleness indicator (§10.20.7 T4, owner-approved cheap
+        // option): a REPLAYED card must be visually distinguishable
+        // from a live one. `""` on fresh (`stale !== true`) — no badge,
+        // byte-identical body for a live serve.
+        //
+        // Clock: `staleAsOf` (the replicated history row's ISO) through
+        // the SHARED compact formatter, so the badge ages at render
+        // time exactly like `age`/`fdvAthAgo` (a render-clock value is
+        // by design — freezing it is out of scope). `staleAgeMs` is
+        // only a fallback for a row whose `staleAsOf` is unparseable
+        // (market-data guarantees the trio, but a corrupt payload must
+        // not render a bare badge-less card when the bit IS set).
+        // Neither available → `" 🕰️ stale"` (the bit alone is still
+        // honest; never invent an age).
+        if (values.stale !== true) return '';
+        const ageAtRow = MessageFormatterAdapter.formatCompactAgeText(
+          values.staleAsOf,
+        );
+        if (ageAtRow !== '') return ` 🕰️ stale ${ageAtRow}`;
+        const staleMs = values.staleAgeMs;
+        if (typeof staleMs === 'number' && Number.isFinite(staleMs)) {
+          const reconstructed = MessageFormatterAdapter.formatCompactAgeText(
+            new Date(Date.now() - Math.max(0, staleMs)).toISOString(),
+          );
+          if (reconstructed !== '') return ` 🕰️ stale ${reconstructed}`;
+        }
+        return ' 🕰️ stale';
+      }
       case 'nameLink': {
         // D8/P1-3 (Rick compact card): `[Name](botStartUrl)` when the
         // deep-link resolves, plain `Name` otherwise (never

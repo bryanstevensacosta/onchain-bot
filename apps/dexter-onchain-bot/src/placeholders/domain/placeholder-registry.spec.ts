@@ -41,8 +41,8 @@ describe('placeholder-registry (todo 4 closed vocabulary)', () => {
     ]);
   });
 
-  it('holds the thirty-nine derived keys (devLine is derived, not base)', () => {
-    expect(DERIVED_PLACEHOLDERS).toHaveLength(39);
+  it('holds the forty derived keys (devLine is derived, not base)', () => {
+    expect(DERIVED_PLACEHOLDERS).toHaveLength(40);
     expect([...DERIVED_PLACEHOLDERS]).toEqual([
       'chainDisplay',
       'scanLinks',
@@ -88,18 +88,20 @@ describe('placeholder-registry (todo 4 closed vocabulary)', () => {
       'market1hRow',
       // TH holders top-5 row (plan dexter-rick-compact-card §10.7).
       'holderTopRow',
+      // Staleness indicator (§10.20.7 T4).
+      'staleBadge',
     ]);
   });
 
-  it('grants every command base + derived (61 keys)', () => {
+  it('grants every command base + derived (62 keys)', () => {
     for (const command of ['ca', 'x', 'z', 'bare'] as const) {
-      expect(PLACEHOLDERS_BY_COMMAND[command]).toHaveLength(61);
+      expect(PLACEHOLDERS_BY_COMMAND[command]).toHaveLength(62);
     }
   });
 
-  it('grants timeframe ONLY to c/cc (62 keys)', () => {
-    expect(PLACEHOLDERS_BY_COMMAND.c).toHaveLength(62);
-    expect(PLACEHOLDERS_BY_COMMAND.cc).toHaveLength(62);
+  it('grants timeframe ONLY to c/cc (63 keys)', () => {
+    expect(PLACEHOLDERS_BY_COMMAND.c).toHaveLength(63);
+    expect(PLACEHOLDERS_BY_COMMAND.cc).toHaveLength(63);
     expect(PLACEHOLDERS_BY_COMMAND.c).toContain(TIMEFRAME_PLACEHOLDER);
     expect(PLACEHOLDERS_BY_COMMAND.cc).toContain(TIMEFRAME_PLACEHOLDER);
     for (const command of ['ca', 'x', 'z', 'bare'] as const) {

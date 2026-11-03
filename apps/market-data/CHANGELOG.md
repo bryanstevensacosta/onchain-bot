@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Serve audit — `requestId` + requested/served key + per-field `asOf`
+  (2026-11-03, rick-compact-card §10.20.7 T1):** the four serve lines
+  (`swr-now`, `existence-gate`, `served=fast`, `served=fanout`) now carry
+  `req=r<base36-ms>-<8hex>`, `requested=<caller value>`,
+  `served=<normalized AddressIdVo.key>` and a sorted, space-free
+  `asOf={field:ISO,…}`. The map uses three clocks — the serve clock for
+  values fetched by this request and for the live-only fields
+  (`launchpad`/`venue`/`pairCreatedAt`/`honeypot`), the replayed row's
+  `staleAsOf` for every persisted field plus `bondingCurve`, and the ATH's
+  own `at` — so a future capture is explainable without touching the DB.
+  Absent values are never stamped (`invalid` cards emit `asOf={}`); the
+  `requested` value is sanitized (whitespace folded, 128-char cap).
+  Zero wire change: the snapshot shape and every consumer are untouched.
+  New pure module `snapshot/domain/snapshot-serve-audit.ts` +
+  `snapshot-serve-audit.spec.ts` (15) +
+  `address-snapshot-serve-audit.spec.ts` (6, the four real paths).
+  Suite 175/1522 green, `tsc --noEmit` clean.
+
 ### Fixed
 
 - **`volume24hUsd` was a bucket-sum, not `volume.h24` (2026-11-02,

@@ -132,19 +132,19 @@ describe('TemplateRendererService launchpad (bonding-curve) layout keys', () => 
       }
     });
 
-    it('holds 39 derived keys with the new block right after newTokenIcon', () => {
-      expect(DERIVED_PLACEHOLDERS).toHaveLength(39);
+    it('holds 40 derived keys with the new block right after newTokenIcon', () => {
+      expect(DERIVED_PLACEHOLDERS).toHaveLength(40);
       const keys = [...DERIVED_PLACEHOLDERS];
       const start = keys.indexOf('newTokenIcon') + 1;
       expect(keys.slice(start, start + KEYS.length)).toEqual([...KEYS]);
     });
 
-    it('grants 61 keys (ca|x|z|bare) and 62 (c|cc)', () => {
+    it('grants 62 keys (ca|x|z|bare) and 63 (c|cc)', () => {
       for (const command of ['ca', 'x', 'z', 'bare'] as const) {
-        expect(placeholdersFor(command)).toHaveLength(61);
+        expect(placeholdersFor(command)).toHaveLength(62);
       }
       for (const command of ['c', 'cc'] as const) {
-        expect(placeholdersFor(command)).toHaveLength(62);
+        expect(placeholdersFor(command)).toHaveLength(63);
       }
     });
 

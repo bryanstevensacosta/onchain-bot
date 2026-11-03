@@ -191,6 +191,15 @@ export const DERIVED_PLACEHOLDERS: readonly string[] = [
   // never `N/A`, never a half row. The non-increasing ORDER rule is
   // the CLIENT boundary's job (§10.7).
   'holderTopRow',
+  // Staleness indicator (plan dexter-rick-compact-card §10.20.7 T4,
+  // owner-approved cheap option): `staleBadge` — `""` on a FRESH serve,
+  // otherwise `" 🕰️ stale " + compact age`. The plumbing already
+  // existed (`ResolvedToken.stale` / `staleAsOf` / `staleAgeMs`); this
+  // key is the missing RENDER, so a 40-minute replay can never look
+  // like a live card again. Owns its leading space (suffix-key
+  // precedent: `ageSuffix`/`venueSuffix`), no backticks, no escaping
+  // needed (`stale` + digits + `m/h/d` carry no V2 specials).
+  'staleBadge',
 ];
 
 /** Chart timeframe — valid ONLY inside `c`/`cc` bodies. */
