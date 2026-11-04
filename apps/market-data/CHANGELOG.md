@@ -29,6 +29,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Dusted PDAs read as launchpads — non-pump mints served
+  `launchpad: pump-fun` (2026-11-04, rick-compact-card §10.20.7 T6):**
+  the Solana detector treated `account !== null` as a launch. A PDA is
+  an address anyone can fund, so the pump `bonding-curve` PDA of USDC
+  (`8Rr2Qo9…`, 2,000,000 lamports) and of BONK (`HYdTodMn…`,
+  1,122,000,004 lamports) exists as a **system-owned, zero-byte**
+  account — and both mints resolved `pump-fun`. The probe now requires
+  an **initialized** account (non-empty base64 payload) through
+  `launchpad/domain/launchpad-account.ts`, applied to all five Solana
+  candidates (pump, launchlab WSOL/USDC pools, moonit, boop), so a
+  dusted PDA falls through to the next leg instead of short-circuiting
+  the batch. The real DOGEOWEEN curve (pump-owned, 224 chars) still
+  resolves `pump-fun`. Diagnosis is durable: one `launchpad:detect …
+verdict=… strategies=pump:miss-empty,… ms=…` line per call (plus
+  `launchpad:hint … applied=true|false` for the Gecko hint). Specs:
+  `launchpad-account.spec.ts` (5) + `launchpad-detector-dust.spec.ts`
+  (7, the verbatim USDC/BONK/DOGEOWEEN captures). Suite 177/1534
+  green, `tsc --noEmit` clean. Acceptance (20 rounds × 2 tokens,
+  31 s apart): **40/40 serves `launchpad = null`** (20/20 per token),
+  24/24 detector lines `verdict=null` + `pump:miss-empty`; positive
+  control DOGEOWEEN still `pump-fun` via `pump:hit`.
+
 - **`volume24hUsd` was a bucket-sum, not `volume.h24` (2026-11-02,
   rick-compact-card §10.20.7 T3):** both DexScreener mappers
   (`toPairSummary` in `dexscreener.service.ts` and

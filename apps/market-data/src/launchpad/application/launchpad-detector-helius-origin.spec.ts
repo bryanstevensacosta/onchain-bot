@@ -26,7 +26,9 @@ const ASSOCIATED_TOKEN = 'ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL';
 
 function account(owner: string) {
   return {
-    data: ['', 'base64'] as unknown as readonly [string, string],
+    // Non-empty payload: a real curve/pool account carries data
+    // (dusted PDAs with zero bytes are rejected since T6).
+    data: ['AQ==', 'base64'] as unknown as readonly [string, string],
     executable: false,
     lamports: 1000,
     owner,

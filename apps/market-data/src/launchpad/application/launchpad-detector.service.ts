@@ -6,8 +6,10 @@ import { DexScreenerService } from 'provider/infrastructure/dexscreener';
 import { resolveDexScreenerSlug } from 'provider/infrastructure/dexscreener/dexscreener.service';
 import { HeliusService } from 'provider/infrastructure/helius/helius.service';
 import { SolanaRpcService } from 'provider/infrastructure/solana-rpc/solana-rpc.service';
+import type { SolanaAccountInfoValue } from 'provider/infrastructure/solana-rpc/solana-rpc.types';
 import type { LaunchpadInfo } from '../domain/launchpad-info';
 import type { LaunchpadDetectorPort } from '../domain/launchpad-detector.port';
+import { isInitializedLaunchpadAccount } from '../domain/launchpad-account';
 import {
   corroboratePumpSuffix,
   hasPumpSuffix,
@@ -338,6 +340,52 @@ type FactoryVerdict =
 
 const FACTORY_UNAVAILABLE: FactoryVerdict = { kind: 'unavailable' };
 
+/**
+ * Per-strategy diagnosis trace (`dexter-rick-compact-card` §10.20.7 T6).
+ *
+ * One mutable array per `detectLaunchpad` call — never shared state, so
+ * two concurrent serves can never cross-contaminate. Every leg appends
+ * `<leg>:hit` or `<leg>:miss-<reason>` the moment it decides, and the
+ * wrapper emits ONE `launchpad:detect …` line at the end. That line is
+ * the artifact the acceptance run diffes: «20 serves ⇒ valor
+ * constante» is read straight off `verdict=`, and `strategies=` names
+ * the leg that produced it (or every leg that missed, with the reason —
+ * `miss-empty` is a dusted PDA, `miss-missing` a truly absent account).
+ */
+type LaunchpadTrace = string[];
+
+const traceHit = (trace: LaunchpadTrace, leg: string): void => {
+  trace.push(`${leg}:hit`);
+};
+
+const traceMiss = (
+  trace: LaunchpadTrace,
+  leg: string,
+  reason: string,
+): void => {
+  trace.push(`${leg}:miss-${reason}`);
+};
+
+const traceSkip = (
+  trace: LaunchpadTrace,
+  leg: string,
+  reason: string,
+): void => {
+  trace.push(`${leg}:skip-${reason}`);
+};
+
+/**
+ * Account state as the trace names it: `hit` = initialized (carries
+ * data), `missing` = no account at all, `empty` = an account exists
+ * with ZERO bytes — the dusted-PDA class that used to read as a launch.
+ */
+const accountPresence = (
+  account: SolanaAccountInfoValue | null | undefined,
+): 'hit' | 'missing' | 'empty' => {
+  if (account === null || account === undefined) return 'missing';
+  return isInitializedLaunchpadAccount(account) ? 'hit' : 'empty';
+};
+
 function withTimeout<T>(work: Promise<T>, ms: number): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | null = null;
   const guard = new Promise<never>((_, reject) => {
@@ -446,27 +494,38 @@ export class LaunchpadDetectorService implements LaunchpadDetectorPort {
     chain: string,
     address: string,
   ): Promise<LaunchpadInfo | null> {
+    const trace: LaunchpadTrace = [];
+    const startedAt = Date.now();
+    let found: LaunchpadInfo | null = null;
     try {
-      return await withTimeout(
-        this.detectInner((chain ?? '').trim(), (address ?? '').trim()),
+      found = await withTimeout(
+        this.detectInner((chain ?? '').trim(), (address ?? '').trim(), trace),
         DETECTOR_TIMEOUT_MS,
       );
     } catch (err) {
-      this.logger.debug(
-        `detectLaunchpad null (chain=${chain}): ${(err as Error).message}`,
-      );
-      return null;
+      traceMiss(trace, 'detector', (err as Error).message);
     }
+    // ONE durable line per call (T6 acceptance artifact): verdict +
+    // every leg that decided, in evaluation order. Never logs the
+    // token name/symbol (raw content stays out of logs).
+    this.logger.log(
+      `launchpad:detect chain=${(chain ?? '').trim()} address=${(address ?? '').trim()} verdict=${found?.id ?? 'null'} strategies=${trace.length === 0 ? 'none' : trace.join(',')} ms=${Date.now() - startedAt}`,
+    );
+    return found;
   }
 
   private async detectInner(
     chain: string,
     address: string,
+    trace: LaunchpadTrace,
   ): Promise<LaunchpadInfo | null> {
-    if (chain === '' || address === '') return null;
+    if (chain === '' || address === '') {
+      traceMiss(trace, 'input', 'empty');
+      return null;
+    }
     const normalized = chain.toLowerCase();
     if (SOLANA_CHAINS.has(normalized)) {
-      const result = await this.detectSolana(address);
+      const result = await this.detectSolana(address, trace);
       // Pump-suffix seam (dexter plan todo 48, rank 3,
       // corroboration-only): observe-only annotation — NEVER alters the
       // verdict (suffix-alone stays null per R1
@@ -487,15 +546,22 @@ export class LaunchpadDetectorService implements LaunchpadDetectorPort {
       return result;
     }
     const evm = EVM_CHAIN_ALIASES[normalized] ?? null;
-    if (evm === null) return null;
-    return this.detectEvm(evm, address);
+    if (evm === null) {
+      traceMiss(trace, 'chain', 'unmapped');
+      return null;
+    }
+    return this.detectEvm(evm, address, trace);
   }
 
-  private async detectSolana(mint: string): Promise<LaunchpadInfo | null> {
+  private async detectSolana(
+    mint: string,
+    trace: LaunchpadTrace,
+  ): Promise<LaunchpadInfo | null> {
     let mintBytes: Uint8Array;
     try {
       mintBytes = addressToBytes(mint);
     } catch {
+      traceMiss(trace, 'input', 'malformed-mint');
       return null;
     }
     let pumpPda: string;
@@ -525,6 +591,7 @@ export class LaunchpadDetectorService implements LaunchpadDetectorPort {
         BOOP_PROGRAM,
       ).address;
     } catch {
+      traceMiss(trace, 'pda', 'derive-failed');
       return null;
     }
     const [batch, heaven] = await Promise.all([
@@ -539,38 +606,65 @@ export class LaunchpadDetectorService implements LaunchpadDetectorPort {
     ]);
     if (batch !== null) {
       const [pump, wsol, usdc] = batch;
-      if (pump !== null && pump !== undefined) {
+      const pumpState = accountPresence(pump);
+      if (pumpState === 'hit') {
+        traceHit(trace, 'pump');
         return launchpadInfo('pump-fun', 'solana', mint);
       }
-      const pools = [wsol, usdc].filter(
-        (entry) => entry !== null && entry !== undefined,
+      traceMiss(trace, 'pump', pumpState);
+      const wsolState = accountPresence(wsol);
+      const usdcState = accountPresence(usdc);
+      traceMiss(trace, 'launchlab-wsol', wsolState);
+      traceMiss(trace, 'launchlab-usdc', usdcState);
+      const pools = [wsol, usdc].filter((entry) =>
+        isInitializedLaunchpadAccount(entry),
       );
       for (const pool of pools) {
         const brand = this.launchlabBrand(pool?.data?.[0] ?? '');
         if (brand !== null) {
+          traceHit(trace, `launchlab-${brand}`);
           return launchpadInfo(brand, 'solana', mint);
         }
       }
       if (pools.length > 0) {
+        traceHit(trace, 'launchlab');
         return launchpadInfo('raydium-launchlab', 'solana', mint);
       }
       const moonit = batch[3];
-      if (moonit !== null && moonit !== undefined) {
+      const moonitState = accountPresence(moonit);
+      if (moonitState === 'hit') {
+        traceHit(trace, 'moonit');
         return launchpadInfo('moonit', 'solana', mint);
       }
+      traceMiss(trace, 'moonit', moonitState);
       const boop = batch[4];
-      if (boop !== null && boop !== undefined) {
+      const boopState = accountPresence(boop);
+      if (boopState === 'hit') {
+        traceHit(trace, 'boop');
         return launchpadInfo('boop', 'solana', mint);
       }
+      traceMiss(trace, 'boop', boopState);
+    } else {
+      // Transport-level miss (every RPC tier failed): NOT negative
+      // evidence — the next serve re-probes.
+      traceMiss(trace, 'batch', 'rpc-failed');
     }
     if (heaven) {
+      traceHit(trace, 'heaven');
       return launchpadInfo('heaven', 'solana', mint);
     }
+    traceMiss(trace, 'heaven', 'miss');
     // LAST resort (todo 36): archival Helius history leg — ONLY after
     // the fast legs (PDA batch + heaven) all miss (closed/absent
     // curves on graduated-old tokens). Fast hits return above with
     // ZERO Helius calls (spec-pinned via spy).
-    return this.detectHeliusOrigin(mint);
+    const heliusOrigin = await this.detectHeliusOrigin(mint);
+    if (heliusOrigin === null) {
+      traceMiss(trace, 'helius', 'miss');
+      return null;
+    }
+    traceHit(trace, 'helius');
+    return heliusOrigin;
   }
 
   private launchlabBrand(poolDataBase64: string): string | null {
@@ -623,8 +717,12 @@ export class LaunchpadDetectorService implements LaunchpadDetectorPort {
   private async detectEvm(
     chain: string,
     address: string,
+    trace: LaunchpadTrace,
   ): Promise<LaunchpadInfo | null> {
-    if (!/^0x[0-9a-fA-F]{40}$/.test(address)) return null;
+    if (!/^0x[0-9a-fA-F]{40}$/.test(address)) {
+      traceMiss(trace, 'input', 'bad-evm-address');
+      return null;
+    }
     // Shared slow-phase deadline (parallel follow-up): ONE wall-clock
     // instant (start + slowLegMs). Each network-bound leg gets its OWN
     // AbortController cut at that instant — no leg outlives the budget,
@@ -664,14 +762,40 @@ export class LaunchpadDetectorService implements LaunchpadDetectorPort {
       // generic, unchanged): a slower bankr hit still beats a faster
       // Pons hit. Rejections fail open (skipped — all-fail is null).
       if (settled[0].status === 'fulfilled' && settled[0].value === true) {
+        traceHit(trace, 'bankr');
         return launchpadInfo('bankr', chain, address);
       }
+      traceMiss(
+        trace,
+        'bankr',
+        BANKR_CHAINS.has(chain)
+          ? settled[0].status === 'fulfilled'
+            ? 'miss'
+            : 'rejected'
+          : 'chain-gated',
+      );
       if (settled[1].status === 'fulfilled' && settled[1].value !== null) {
+        traceHit(trace, 'mintclub');
         return settled[1].value;
       }
+      traceMiss(
+        trace,
+        'mintclub',
+        settled[1].status === 'fulfilled' ? 'miss' : 'rejected',
+      );
       if (settled[2].status === 'fulfilled' && settled[2].value === true) {
+        traceHit(trace, 'pons');
         return launchpadInfo('pons', chain, address);
       }
+      traceMiss(
+        trace,
+        'pons',
+        PONS_CHAINS.has(chain)
+          ? settled[2].status === 'fulfilled'
+            ? 'miss'
+            : 'rejected'
+          : 'chain-gated',
+      );
     } finally {
       bankrLeg.done();
       mintclubLeg.done();
@@ -725,13 +849,18 @@ export class LaunchpadDetectorService implements LaunchpadDetectorPort {
     try {
       if (await this.getCachedFlap(chain, address)) {
         this.logger.debug(`flap-cache hit (chain=${chain}) — receipt skipped`);
+        traceHit(trace, 'flap-positive-cache');
         return launchpadInfo('flap', chain, address);
       }
+      traceMiss(trace, 'flap-positive-cache', 'miss');
       const mismatchCached = await this.getCachedFlapMismatch(chain, address);
       if (mismatchCached) {
         this.logger.debug(
           `flap factory-mismatch cache hit (chain=${chain}) — Alchemy skipped`,
         );
+        traceSkip(trace, 'factory', 'mismatch-cached');
+      } else {
+        traceMiss(trace, 'flap-mismatch-cache', 'miss');
       }
       const settled = await Promise.allSettled([
         mismatchCached
@@ -749,15 +878,31 @@ export class LaunchpadDetectorService implements LaunchpadDetectorPort {
         if (verdict.id === 'flap') {
           await this.putCachedFlap(chain, address);
         }
+        traceHit(trace, `factory-${verdict.id}`);
         return launchpadInfo(verdict.id, chain, address);
       }
+      traceMiss(
+        trace,
+        'factory',
+        verdict.kind === 'mismatch' ? 'mismatch' : 'unavailable',
+      );
       if (settled[1].status === 'fulfilled' && settled[1].value === true) {
         this.logger.debug(
           `flapsh-pair corroborated (chain=${chain}) — factory miss upgraded`,
         );
         await this.putCachedFlap(chain, address);
+        traceHit(trace, 'flapsh');
         return launchpadInfo('flap', chain, address);
       }
+      traceMiss(
+        trace,
+        'flapsh',
+        flapshLeg === null
+          ? 'chain-gated'
+          : settled[1].status === 'fulfilled'
+            ? 'miss'
+            : 'rejected',
+      );
       if (verdict.kind === 'mismatch') {
         await this.putCachedFlapMismatch(chain, address);
         return null;
@@ -767,8 +912,10 @@ export class LaunchpadDetectorService implements LaunchpadDetectorPort {
           `flap page corroborated (chain=${chain}) — factory unavailable`,
         );
         await this.putCachedFlap(chain, address);
+        traceHit(trace, 'flap-page');
         return launchpadInfo('flap', chain, address);
       }
+      traceMiss(trace, 'flap-page', 'miss');
       return null;
     } finally {
       factoryLeg.done();

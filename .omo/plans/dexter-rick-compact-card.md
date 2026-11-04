@@ -1337,10 +1337,89 @@ recibido>`, `served=<AddressIdVo.key>` normalizado: `4knP…pump` →
   (10) + counts de catálogo actualizados — dexter **88 suites / 1078 tests
   green**. El body sigue siendo del owner: pegar `{{staleBadge}}` al final
   de la línea de FDV (o donde el owner prefiera) es su edición.
-- **T5 / T6 — abiertas, sin tocar.** Se abordan juntos (misma superficie:
-  resolución `launchpad/venue/pairCreatedAt/bondingCurve` + caché de 30 s),
-  T6 diagnóstico-primero.
-- **Estado git:** T3 = `6280e0be`, T2 = `0eb3bebe` (ambos commiteados en
-  `dev`, sin push); T1+T4 commiteados en la lane siguiente. El push a `dev`
-  espera a que el bloque T1–T6 cierre completo (cada push dispara deploy de
-  staging).
+- **T6 — CERRADO (causa medida + fix + traza).** El `null → pump-fun` en
+  mints NO pump **no era ausencia de evidencia: era un falso positivo
+  del predicado de existencia**. Una PDA es solo una dirección fuera de
+  la curva ed25519 — cualquiera puede "crearla" transfiriéndole
+  lamports. Captura `getAccountInfo` verbatim (2026-11-03, RPC público):
+  la PDA `bonding-curve` de pump para USDC
+  (`8Rr2Qo9ch94zRZxojHfg7Xeq8DfAp9mfNaLZnQScnpbA`) existe como cuenta
+  **del system program con 0 bytes** (2.000.000 lamports); la de BONK
+  (`HYdTodMngpgXxJAMxqiN5E8p1SMzTy24eNM2Y3yWpuj2`) idem con
+  1.122.000.004 lamports. La curva REAL de DOGEOWEEN
+  (`Cegqp2NF…EYpLTQ3`) es de `6EF8rrec…` (pump), 224 chars de data,
+  `space=166`. El detector miraba solo `account !== null` ⇒ polvo de
+  cualquiera = "lanzado en pump.fun". **Fix:**
+  `launchpad/domain/launchpad-account.ts`
+  (`isInitializedLaunchpadAccount`: cuenta no nula + payload base64 no
+  vacío, sin pinear longitudes de programa) aplicado a las CINCO
+  candidatas Solana en `detectSolana` (`pump`,
+  `launchlab-wsol`/`-usdc`, `moonit`, `boop`), así que una PDA con polvo
+  cae a la siguiente pata en vez de cortocircuitar el batch. La curva
+  real sigue resolviendo `pump-fun`. **Traza:** una línea
+  `launchpad:detect chain=… address=… verdict=… strategies=pump:miss-empty,…,heaven:miss-miss,helius:miss-miss ms=…`
+  por llamada (`hit` / `miss-missing` / `miss-empty` / `miss-rpc-failed`,
+  y las patas EVM + `flap-positive-cache`/`flap-mismatch-cache`), más
+  `launchpad:hint source=gecko … applied=true|false reason=…` en el seam
+  del snapshot: un hint ignorado ahora es tan visible como uno aplicado.
+  Evidencia: `launchpad-account.spec.ts` (5) +
+  `launchpad-detector-dust.spec.ts` (7, fixtures verbatim de las tres
+  capturas) + las fixtures existentes corregidas (una cuenta "viva" ya
+  lleva data; el patrón `['', 'base64']` pasó a ser el caso negativo).
+  Suite `apps/market-data` **177 suites / 1534 tests green**,
+  `tsc --noEmit` limpio. **Aceptación (2026-11-04, 20 rondas × 2
+  tokens, 31 s de separación, instancia `:4010` con el build T6):**
+  40/40 serves HTTP 200 y `launchpad = null` en **20/20 por token**
+  (USDC `EPjFWdd…`, BONK `DezXAZ…`); las 24 líneas `launchpad:detect`
+  capturadas dan `verdict=null` con `strategies=pump:miss-empty,
+launchlab-wsol:miss-missing,…,helius:miss-miss` (algunas rondas
+  frescas emiten DOS líneas — fast-path + tail, comportamiento
+  preexistente y coincidente). Control positivo en la misma build:
+  DOGEOWEEN `4knP…pump` ⇒ `verdict=pump-fun strategies=pump:hit`,
+  `bondingCurve.progressPercent 0.4303`, `volume24hUsd 1.44`. La
+  oscilación fresca/SWR es exacta: 10 frescas + 10 SWR por token
+  (rondas pares = `stale=true`) — eso es **T5**, no T6; una ronda
+  fresca de USDC (ronda 7) sirvió `venue=null` por presupuesto de tail
+  (preexistente).
+- **T5 — abierta.** Estabilidad de `launchpad`/`venue`/`pairCreatedAt`/
+  `bondingCurve` entre serves (caché de snapshot de 30 s + productores
+  múltiples). Con T6 cerrado, la mitad "launchpad" ya es determinista
+  para clases sin launchpad (USDC/BONK ⇒ `null` constante); la
+  aceptación de 20 serves con `?cb=<n>` sigue pendiente. **Ojo:** parte
+  de la variación de `venue`/`pairCreatedAt` NO es caché sino la
+  selección de par por liquidez (ver §10.20.13).
+- **Estado git:** T3 = `6280e0be`, T2 = `0eb3bebe`, T1+T4 = `c3ffe87f`
+  (commiteados en `dev`, sin push); T6 en la lane siguiente. El push a
+  `dev` espera a que el bloque T1–T6 cierre completo (cada push dispara
+  deploy de staging).
+
+### 10.20.13 Hallazgo nuevo (2026-11-04) — el par "best-liquidity" puede ser del OTRO lado
+
+No es uno de los siete deltas y **no se toca sin decisión del owner**,
+pero salió al reproducir T6 y explica por qué una tarjeta de USDC
+mostraba datos de otro token.
+
+`getBestPairSummaryForChain` /
+`selectBestPairSummaryForSlug` eligen el par por liquidez **sin mirar el
+lado**; `provider-quote.fetchers.ts` resuelve la IDENTIDAD por el lado
+correcto (todo 20: `baseMatch ?? quoteMatch`) pero lee los valores de
+mercado de `best` **tal cual** (`priceUsd`, `marketCap`, `fdv`,
+`liquidityUsd`, `volume24h`, `priceChange1h`, txns). Con el mint
+solicitado en el lado QUOTE, la tarjeta sirve los números del token
+BASE.
+
+Evidencia (USDC canónico, 2026-11-04): el par de mayor liquidez del mint
+es `pumpswap PUMP/USDC` (`liq 22.165.963`, `vol.h24 2.781.931`,
+`created 1752512149000`), y el serve devolvió `priceUsd 0.003899`
+(= precio de PUMP), `fdvUsd 277.368.465` y
+`pairCreatedAt 2025-07-14T16:55:49Z` **bajo la dirección de USDC**, cuyo
+`totalSupply` sí era el real (71.138.360.075). Otras rondas eligieron
+`raydium CLMM` ⇒ `venue`/`pairCreatedAt` cambian entre serves **sin que
+la caché de 30 s intervenga**.
+
+Decisión pendiente (owner): (a) restringir el pick a pares con el mint
+en BASE (pierde los pools profundos que cotizan el token), o (b) invertir
+precio/FDV/liquidez cuando el mint está en QUOTE — el volumen/change a
+nivel de par no es invertible, así que (b) deja tres campos con
+semántica ambigua. Ninguna es un one-liner; hasta entonces, una tarjeta
+de un token quote-side no debe compararse con Rick ni usarse como señal.

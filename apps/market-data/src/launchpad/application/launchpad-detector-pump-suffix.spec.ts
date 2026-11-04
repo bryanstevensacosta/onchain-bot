@@ -133,7 +133,9 @@ describe('detector-level falsifier (suffix never decides)', () => {
     const solanaRpc = {
       getMultipleAccounts: jest.fn().mockResolvedValue([
         {
-          data: ['', 'base64'] as unknown as readonly [string, string],
+          // Initialized curve (non-empty data); the dusted-PDA shape is
+          // covered by the T6 dust spec.
+          data: ['AQ==', 'base64'] as unknown as readonly [string, string],
           executable: false,
           lamports: 1000,
           owner: '6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P',

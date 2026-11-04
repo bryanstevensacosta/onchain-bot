@@ -8,10 +8,15 @@ const mockedAxios = axios as jest.Mocked<typeof axios>;
 
 const CHALE = '2o1wthqgEbeLr3Lxv4LtBYHtFTbMK4TmSr9U5RsPpump';
 
-function account(owner: string, raw?: Uint8Array) {
+/**
+ * Initialized-account fixture (rick-compact-card T6): a real curve/pool
+ * account ALWAYS carries data, so the default payload must be non-empty
+ * — an empty payload is the dusted-PDA shape `emptyAccount` pins.
+ */
+function account(owner: string, raw: Uint8Array = new Uint8Array([1])) {
   return {
     data: [
-      raw ? Buffer.from(raw).toString('base64') : '',
+      Buffer.from(raw).toString('base64'),
       'base64',
     ] as unknown as readonly [string, string],
     executable: false,

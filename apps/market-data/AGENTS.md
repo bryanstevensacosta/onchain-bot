@@ -3128,4 +3128,64 @@ HONESTY: a field is listed only when the snapshot carries a value
 `snapshot-serve-audit.spec.ts` (clock math, sanitation, formatting) +
 `address-snapshot-serve-audit.spec.ts` (the four real paths, all
 adapters stubbed, including an ATH whose stamp differs from the serve).
-Suite 175/1522 green.
+Suite 175/1522 green at T1 close (T6 later: 177/1534).
+
+## LAUNCHPAD DETECTOR (rick-compact-card §10.20.7 T6, 2026-11-04) — existence is NOT evidence
+
+**The false positive (measured 2026-11-03).** For two mints that never
+launched on pump.fun the card served `launchpad: pump-fun`: USDC
+`EPjFWdd…` and BONK `DezXAZ…`. Cause: a PDA is only an address off the
+ed25519 curve — anyone can make it "exist" by transferring lamports.
+The pump `bonding-curve` PDA then answers `getMultipleAccounts` as a
+**system-owned, zero-byte account**, and the detector's existence-only
+probe (`account !== null`) read that as a live curve. Verbatim
+`getAccountInfo` capture:
+
+| mint                  | pump `bonding-curve` PDA                       | account                                                    |
+| --------------------- | ---------------------------------------------- | ---------------------------------------------------------- |
+| USDC `EPjFWdd…`       | `8Rr2Qo9ch94zRZxojHfg7Xeq8DfAp9mfNaLZnQScnpbA` | owner `111…` (system), `dataLen=0`, 2,000,000 lamports     |
+| BONK `DezXAZ…`        | `HYdTodMngpgXxJAMxqiN5E8p1SMzTy24eNM2Y3yWpuj2` | owner `111…` (system), `dataLen=0`, 1,122,000,004 lamports |
+| DOGEOWEEN `4knP…pump` | `Cegqp2NFfKGpsbnx8vKpPRxwV2E4QRa7SLTExEYpLTQ3` | owner `6EF8rrec…` (pump), `dataLen=224`, `space=166`       |
+
+**The guard.** `launchpad/domain/launchpad-account.ts`
+(`isInitializedLaunchpadAccount`) requires a non-null account with a
+non-empty base64 payload. It is deliberately data-only (no
+per-program length/discriminator pin): every launchpad leg — pump
+curve, Raydium launchlab pool, Moonit curve, Boop curve — writes a
+non-empty account, and a dusted PDA cannot. Applied to all five
+candidates in `detectSolana` (`pump`, `launchlab-wsol`/`-usdc`,
+`moonit`, `boop`), so a dusted pump PDA falls through to the NEXT leg
+instead of short-circuiting the batch.
+
+**The trace.** One `launchpad:detect` line per call (T6 acceptance
+artifact), e.g.
+
+```
+launchpad:detect chain=solana address=EPjFWdd… verdict=null strategies=pump:miss-empty,launchlab-wsol:miss-missing,…,heaven:miss-miss,helius:miss-miss ms=608
+```
+
+`<leg>:hit` = produced the verdict; `<leg>:miss-missing` = no account;
+`<leg>:miss-empty` = account exists with zero bytes (the dust class);
+`<leg>:miss-rpc-failed` = transport miss on the whole batch (NOT
+negative evidence). EVM legs trace the same way (`bankr`,
+`mintclub`, `pons`, `flap-positive-cache`, `flap-mismatch-cache`,
+`factory-<id>`, `flapsh`, `flap-page`). The Gecko hint reports next to
+it (`launchpad:hint … applied=true|false reason=…`) — an ignored hint
+is as visible as an applied one.
+
+NOTE: a serve can emit the line TWICE (fast path's detached detector +
+the tail's `resolveLaunchpad`); both read the same underlying account
+state, so `verdict=` is identical. Two calls is pre-existing behavior,
+not new.
+
+**Known adjacent defect (NOT fixed here — owner decision, plan
+§10.20.13).** The quote-side identity fix (todo 20) resolves WHICH
+token the best pair describes, but the market values are still read
+from `best` verbatim (`priceUsd`, `fdv`, `liquidityUsd`,
+`volume24hUsd`, `priceChange*`). When the requested mint sits on the
+QUOTE side — USDC in the `PUMP/USDC` pumpswap pool, the largest-liquidity
+pair for that mint (22.1M USD) — the card serves PUMP's price/FDV/volume
+under the USDC address (`priceUsd 0.003899`, `fdvUsd 277M` against a
+`totalSupply` of 71.1B USDC). Inverting price alone would not fix the
+pair-level volume/change, so this needs a decision (base-side-only pick
+vs quote-side inversion) before any code change.

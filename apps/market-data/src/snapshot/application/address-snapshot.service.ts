@@ -2492,6 +2492,27 @@ export class AddressSnapshotService {
         knownId,
         inputValue,
       );
+      this.logger.log(
+        `launchpad:hint source=gecko hint=${outcome.quote.geckoLaunchpadHint} applied=true`,
+      );
+    } else if (
+      typeof outcome.quote.geckoLaunchpadHint === 'string' &&
+      outcome.quote.geckoLaunchpadHint !== ''
+    ) {
+      // T6 diagnosis: an ignored hint must be as visible as an applied
+      // one — otherwise "detector said null but the card says pump-fun"
+      // cannot be attributed from the log alone.
+      const reason =
+        launchpad !== null
+          ? 'detector-positive'
+          : knownId !== 'solana'
+            ? 'chain-gated'
+            : kind !== 'token'
+              ? 'kind-gated'
+              : 'not-allowlisted';
+      this.logger.log(
+        `launchpad:hint source=gecko hint=${outcome.quote.geckoLaunchpadHint} applied=false reason=${reason}`,
+      );
     }
     // Transient honeypot failure: name it under the SAME `tail:honeypot`
     // key the timeout uses (`degraded: true` either way), but ONLY when
