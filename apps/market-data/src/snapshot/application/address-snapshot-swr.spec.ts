@@ -57,7 +57,10 @@ interface ExistenceState {
 
 interface HarnessOptions {
   readonly mode?: FetcherMode;
-  readonly existence?: { verdict: 'exists' | 'missing' | 'unresolved'; reason: string };
+  readonly existence?: {
+    verdict: 'exists' | 'missing' | 'unresolved';
+    reason: string;
+  };
 }
 
 interface Harness {
@@ -228,7 +231,8 @@ describe('AddressSnapshotService SWR-now serve (todo 21a acceptance)', () => {
     expect(first.staleAsOf).toBe(warmAt);
     expect(first.staleAgeMs).toBeGreaterThanOrEqual(MINUTE_MS);
     expect(first.priceUsd).toBe(1);
-    // Live-only extras never ride an SWR serve.
+    // This row predates the T5 extras (and carries none): the replay
+    // is honest — nothing to serve, so `null`.
     expect(first.launchpad).toBeNull();
     expect(first.venue).toBeNull();
     expect(first.pairCreatedAt).toBeNull();
@@ -339,5 +343,90 @@ describe('AddressSnapshotService SWR-now serve (todo 21a acceptance)', () => {
     expect(second.fdvAth).toBeNull();
     expect(h.existence.calls).toHaveLength(1);
     expect(h.fetchState.calls).toBe(0);
+  });
+});
+
+describe('AddressSnapshotService SWR-now replayable extras (T5)', () => {
+  const EXTRAS = {
+    launchpad: {
+      id: 'pump-fun',
+      name: 'Pump.fun',
+      url: 'https://pump.fun/coin/4knPNtzr1KgN9G4AtJTyCUAXZkndqZGcMXX5Fu8cpump',
+    },
+    venue: { dexId: 'meteora', labels: [] as ReadonlyArray<string> },
+    pairCreatedAt: '2026-10-31T11:59:39.000Z',
+  };
+
+  async function seedWithExtras(
+    h: Harness,
+    ageMs: number,
+    extras: Record<string, unknown>,
+  ): Promise<void> {
+    const warm = warmRowSpec(ageMs);
+    const saved = await h.history.saveSeeded({
+      ...warm.row,
+      quote: { ...warm.row.quote, ...extras },
+    });
+    expect(saved).not.toBeNull();
+  }
+
+  it('replays launchpad/venue/pairCreatedAt instead of nulling the card', async () => {
+    const h = await harness();
+    await seedWithExtras(h, MINUTE_MS, EXTRAS);
+
+    const card = await h.snapshots.getSnapshot(input);
+    expect(card.stale).toBe(true);
+    expect(card.launchpad).toEqual(EXTRAS.launchpad);
+    expect(card.venue).toEqual(EXTRAS.venue);
+    expect(card.pairCreatedAt).toBe(EXTRAS.pairCreatedAt);
+    // The background refresh still runs (replay never replaces live).
+    await h.snapshots.backgroundRefreshHandle();
+  });
+
+  it('stops replaying the extras past the extras bound (row still SWR-eligible)', async () => {
+    const h = await harness({ mode: 'hold' });
+    // 15 min: inside the 24h SWR window, past the 10 min extras bound.
+    await seedWithExtras(h, 15 * MINUTE_MS, EXTRAS);
+
+    const card = await h.snapshots.getSnapshot(input);
+    expect(card.stale).toBe(true);
+    expect(card.launchpad).toBeNull();
+    expect(card.venue).toBeNull();
+    expect(card.pairCreatedAt).toBeNull();
+    // Release the held refresh so the module teardown stays clean.
+    await waitFor(() => h.fetchState.releases.length === 1);
+    h.fetchState.releases.shift()?.();
+    await h.snapshots.backgroundRefreshHandle();
+  });
+
+  it('fails the extra field closed on a corrupt persisted value', async () => {
+    const h = await harness();
+    await seedWithExtras(h, MINUTE_MS, {
+      launchpad: { id: 'pump-fun' }, // missing name/url
+      venue: { dexId: 'meteora', labels: [7] }, // non-string label
+      pairCreatedAt: 'not-a-date',
+    });
+
+    const card = await h.snapshots.getSnapshot(input);
+    expect(card.stale).toBe(true);
+    expect(card.launchpad).toBeNull();
+    expect(card.venue).toBeNull();
+    expect(card.pairCreatedAt).toBeNull();
+    await h.snapshots.backgroundRefreshHandle();
+  });
+
+  it('the fresh pipeline persists the extras into the history row', async () => {
+    const h = await harness();
+    const card = await h.snapshots.getSnapshot(input);
+    expect(card.stale).toBe(false);
+
+    const rows = await h.history.listRecent(50);
+    const last = rows[rows.length - 1];
+    // The stub pipeline has no launchpad/venue resolver data here, so
+    // the persisted values are the honest nulls — the KEYS must still
+    // ride the quote so a later replay can read them.
+    expect(last?.quote).toHaveProperty('launchpad');
+    expect(last?.quote).toHaveProperty('venue');
+    expect(last?.quote).toHaveProperty('pairCreatedAt');
   });
 });

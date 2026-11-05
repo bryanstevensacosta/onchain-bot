@@ -8,6 +8,8 @@ import {
   type SnapshotQuote,
 } from 'snapshot/domain/snapshot-quote.types';
 import type { BondingCurveInfo } from 'snapshot/domain/snapshot.types';
+import type { LaunchpadInfo } from 'launchpad/domain/launchpad-info';
+import type { SnapshotVenue } from 'snapshot/domain/snapshot-venue';
 
 export interface AggregationOutcome {
   readonly quote: SnapshotQuote;
@@ -189,6 +191,12 @@ export class SnapshotAggregatorService {
         | string
         | HolderConcentration
         | BondingCurveInfo
+        // Replay-only extras (T5) are part of `SnapshotQuote` but never
+        // merged (absent from `SNAPSHOT_QUOTE_FIELDS`); they ride the
+        // accumulator only so the `emptySnapshotQuote()` seed keeps its
+        // exact type.
+        | LaunchpadInfo
+        | SnapshotVenue
         | ReadonlyArray<unknown>
         | null;
     };

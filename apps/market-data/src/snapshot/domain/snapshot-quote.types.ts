@@ -10,8 +10,10 @@
  * `aggregators/`).
  */
 import type { ProviderRateLimitConfig } from 'provider/domain/provider-limiter-config';
+import type { LaunchpadInfo } from 'launchpad/domain/launchpad-info';
 import { SNAPSHOT_NUMBERS_TTL_SECONDS } from './snapshot-ttl-policy';
 import type { BondingCurveInfo } from './snapshot.types';
+import type { SnapshotVenue } from './snapshot-venue';
 
 export interface DevWalletQuote {
   readonly wallet: string;
@@ -175,6 +177,26 @@ export interface SnapshotQuote {
    * `fdvProvenance`.
    */
   readonly bondingCurve?: BondingCurveInfo | null;
+  /**
+   * Replayable live extras (`rick-compact-card` §10.20.7 T5,
+   * 2026-11-04): `launchpad`, `venue` and `pairCreatedAt`.
+   *
+   * These used to be LIVE-ONLY, so every SWR replay nulled them and the
+   * card lost the badge, the chain row and the pair age on ~half the
+   * serves. They now ride `snapshot_history.quote` (jsonb — no
+   * migration) and are served back by `extrasForReplay` only while the
+   * row is inside `SNAPSHOT_EXTRAS_REPLAY_MAX_AGE_MS` (env, default
+   * 600 000 = 10 min) and each value passes its structural guard.
+   *
+   * Deliberately ABSENT from `SNAPSHOT_QUOTE_FIELDS` above: the
+   * aggregator merge never copies them (no fetcher sets them) — they
+   * are assigned at the seam and only replayed from a row. Because the
+   * quote lands on the snapshot via a spread, the persisted keys map
+   * 1:1 onto the wire fields of the same name.
+   */
+  readonly launchpad?: LaunchpadInfo | null;
+  readonly venue?: SnapshotVenue | null;
+  readonly pairCreatedAt?: string | null;
 }
 
 export const SNAPSHOT_QUOTE_FIELDS: ReadonlyArray<keyof SnapshotQuote> = [

@@ -87,7 +87,7 @@ describe('buildServeAsOf', () => {
     });
   });
 
-  it('moves every persisted field to the replay clock; live extras stay on the serve clock', () => {
+  it('moves every persisted field — the replayable extras included — to the replay clock', () => {
     const snapshot = snapshotOf({
       stale: true,
       staleAsOf: REPLAYED_AT,
@@ -97,6 +97,8 @@ describe('buildServeAsOf', () => {
       holders: 42,
       bondingCurve: { onCurve: true, launchpadId: 'pump-fun' },
       launchpad: { id: 'pump-fun' },
+      venue: { dexId: 'meteora', labels: [] },
+      pairCreatedAt: '2026-10-31T11:59:39.000Z',
       fdvAth: { fdvUsd: 16606.0705, at: '2026-10-31T12:03:26.001Z' },
     });
 
@@ -112,10 +114,29 @@ describe('buildServeAsOf', () => {
     // Bonding curve rides `snapshot_history.quote`, so a replay serves
     // it back and its clock is the ROW's, not the serve's.
     expect(asOf.bondingCurve).toBe(REPLAYED_AT);
-    // Live-only: resolved per call even while the numbers replay.
-    expect(asOf.launchpad).toBe(SERVED_AT);
+    // T5: the three extras are persisted + replayed under an age
+    // bound, so their clock is the SAME replay clock — a log line can
+    // no longer claim they were measured now.
+    expect(asOf.launchpad).toBe(REPLAYED_AT);
+    expect(asOf.venue).toBe(REPLAYED_AT);
+    expect(asOf.pairCreatedAt).toBe(REPLAYED_AT);
     // ATH keeps its own clock on both paths.
     expect(asOf.fdvAthUsd).toBe('2026-10-31T12:03:26.001Z');
+  });
+
+  it('a FRESH serve still stamps the extras with the serve clock', () => {
+    const asOf = buildServeAsOf({
+      snapshot: snapshotOf({
+        launchpad: { id: 'pump-fun' },
+        venue: { dexId: 'pumpfun', labels: [] },
+        pairCreatedAt: '2026-11-02T12:00:00.000Z',
+      }),
+      servedAt: SERVED_AT,
+    });
+
+    expect(asOf.launchpad).toBe(SERVED_AT);
+    expect(asOf.venue).toBe(SERVED_AT);
+    expect(asOf.pairCreatedAt).toBe(SERVED_AT);
   });
 
   it('omits absent values and keeps real zeros / empty-string-free strings', () => {

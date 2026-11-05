@@ -12,11 +12,12 @@
  *
  * CLOCKS (three, never merged into one):
  *   - `servedAt`: the serve clock. Values fetched during THIS request
- *     carry it (± the request duration). Live-only fields
- *     (`launchpad`/`venue`/`pairCreatedAt`/`honeypot`) always carry it.
+ *     carry it (± the request duration), and so does `honeypot` — the
+ *     only field that still resolves live on every serve.
  *   - `replayedAt`: `staleAsOf` of the history row a replay served.
- *     Every persisted quote field carries it (and `bondingCurve`, which
- *     rides `snapshot_history.quote` since 2026-10-30).
+ *     Every persisted quote field carries it (plus `bondingCurve`,
+ *     `launchpad`, `venue` and `pairCreatedAt`, which ride
+ *     `snapshot_history.quote` and are re-served under an age bound).
  *   - `fdvAthAt`: the ATH setting row's own timestamp (or the served
  *     clamp instant). The ATH is the ONE value whose clock is neither
  *     of the above — it may be 9 days old on a fresh serve.
@@ -33,25 +34,29 @@ import { SNAPSHOT_QUOTE_FIELDS } from './snapshot-quote.types';
 
 /**
  * Fields that resolve LIVE on every serve and are NEVER persisted to
- * history, so a replay still stamps them with the serve clock
- * (`launchpad`/`venue`/`pairCreatedAt` — `buildSnapshot`; `honeypot` —
- * live per call, absent from `SNAPSHOT_QUOTE_FIELDS` on purpose).
+ * history, so a replay still stamps them with the serve clock.
+ * `honeypot` is the last one standing — `launchpad`/`venue`/
+ * `pairCreatedAt` moved to `SERVE_AUDIT_REPLAYED_EXTRA_FIELDS` when T5
+ * made them replayable (they are persisted inside
+ * `snapshot_history.quote`, guarded by `extrasForReplay`).
  */
-export const SERVE_AUDIT_LIVE_FIELDS: ReadonlyArray<string> = [
-  'launchpad',
-  'venue',
-  'pairCreatedAt',
-  'honeypot',
-];
+export const SERVE_AUDIT_LIVE_FIELDS: ReadonlyArray<string> = ['honeypot'];
 
 /**
- * Persisted-but-not-quote field: `bondingCurve` rides
- * `snapshot_history.quote` (jsonb, 2026-10-30) yet is deliberately
- * absent from `SNAPSHOT_QUOTE_FIELDS` (the aggregator never merges it).
- * Its replay clock is the row's — same rule as the numbers.
+ * Persisted-but-not-quote fields: they ride `snapshot_history.quote`
+ * (jsonb) yet are deliberately absent from `SNAPSHOT_QUOTE_FIELDS` (the
+ * aggregator never merges them). Their replay clock is the row's —
+ * same rule as the numbers.
+ *
+ * `bondingCurve` (2026-10-30) + the T5 trio `launchpad`/`venue`/
+ * `pairCreatedAt` (2026-11-04): a replayed serve reports the row's age
+ * for them instead of pretending they were measured now.
  */
 export const SERVE_AUDIT_REPLAYED_EXTRA_FIELDS: ReadonlyArray<string> = [
   'bondingCurve',
+  'launchpad',
+  'venue',
+  'pairCreatedAt',
 ];
 
 /** The ATH carries its own clock; never the serve/replay one. */

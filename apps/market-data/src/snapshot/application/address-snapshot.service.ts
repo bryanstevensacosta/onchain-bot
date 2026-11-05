@@ -144,6 +144,10 @@ import {
   curveForReplay,
   SNAPSHOT_BONDING_CURVE_REPLAY_MAX_AGE_MS,
 } from '../domain/snapshot-bonding-curve-replay';
+import {
+  extrasForReplay,
+  SNAPSHOT_EXTRAS_REPLAY_MAX_AGE_MS,
+} from '../domain/snapshot-extras-replay';
 
 /** Log helper: nullable ms renders as `n/a` (never crashes the line). */
 const roundMs = (ms: number | null): string =>
@@ -1913,12 +1917,14 @@ export class AddressSnapshotService {
    * Card shape: `status: ready` + the stale trio from the row (ONLY
    * after `isStaleTrioValid` — a corrupt row falls through to the
    * pipeline, never a bit with no age), `launchpad`/`venue`/
-   * `pairCreatedAt` null (live-only extras), `bondingCurve` replayed
+   * `pairCreatedAt` REPLAYED from the row under the same age-bound +
+   * structural-guard pattern as the curve (`snapshot-extras-replay.ts`;
+   * T5), `bondingCurve` replayed
    * from the row ONLY while the row age is inside
    * `SNAPSHOT_BONDING_CURVE_REPLAY_MAX_AGE_MS` (default 10 min) and
    * the persisted object passes the structural guard — otherwise
    * `null` (FULL card; see `snapshot-bonding-curve-replay.ts`),
-   * `fdvAth` from existing
+   * `honeypot` stays live-only (never persisted), `fdvAth` from existing
    * history ONLY (no seed, zero network), `sources` copied from the
    * row, `providerErrors` carrying the `swr-now` audit note (clean of
    * the governor quota-trigger pattern by construction). NEVER cached
@@ -1956,6 +1962,18 @@ export class AddressSnapshotService {
       fdvAth = null;
     }
     this.aging?.clear(args.id.key, args.kind);
+    // Replayable live extras (`rick-compact-card` §10.20.7 T5): the
+    // three fields used to be hard-pinned to `null` here, so every SWR
+    // serve dropped the launchpad badge, the chain row and the pair
+    // age. They now come from the row through the SAME bound+guard
+    // pattern the curve uses. The spread goes AFTER `...row.quote` so
+    // the guard — not the persisted key — is the ONE winner (past the
+    // bound or corrupt → honest `null`).
+    const replayedExtras = extrasForReplay(
+      row.quote,
+      ageMs,
+      SNAPSHOT_EXTRAS_REPLAY_MAX_AGE_MS,
+    );
     return {
       chain: args.id.chain,
       address: args.id.address,
@@ -1971,7 +1989,6 @@ export class AddressSnapshotService {
         args.inputValue,
         row.quote,
       ),
-      launchpad: null,
       // PERSISTED curve replay (`rick-compact-card` §10.16 replay
       // follow-up): `quote.bondingCurve` rides the row (jsonb, no
       // migration) and serves VERBATIM while the row is inside
@@ -1981,8 +1998,6 @@ export class AddressSnapshotService {
       // (the curve may already have graduated). Assigned AFTER both
       // spreads on purpose: `...row.quote` carries the persisted key,
       // so the explicit line is the ONE winner.
-      venue: null,
-      pairCreatedAt: null,
       honeypot: null,
       fdvAth,
       providers: args.supporting,
@@ -1995,6 +2010,7 @@ export class AddressSnapshotService {
         ageMs,
         SNAPSHOT_BONDING_CURVE_REPLAY_MAX_AGE_MS,
       ),
+      ...replayedExtras,
       devWallets: row.quote.devWallets ?? null,
       devPctSupply: row.quote.devPctSupply ?? null,
     };
@@ -2840,6 +2856,20 @@ export class AddressSnapshotService {
         // (unparseable timestamp) falls through to honest pending —
         // never a bit with no age.
         if (isStaleTrioValid(true, staleAsOf, staleAgeMs)) {
+          // Replayable live extras (T5): prefer the value THIS request
+          // resolved live; fall back to the row's persisted copy under
+          // the same age bound the curve uses. Assigned AFTER the quote
+          // spread (a persisted key must never bypass the bound).
+          const replayedExtras = extrasForReplay(
+            staleRow.quote,
+            staleAgeMs,
+            SNAPSHOT_EXTRAS_REPLAY_MAX_AGE_MS,
+          );
+          const staleExtras = {
+            launchpad: launchpad ?? replayedExtras.launchpad,
+            venue: venue ?? replayedExtras.venue,
+            pairCreatedAt: pairCreatedAt ?? replayedExtras.pairCreatedAt,
+          };
           const stale: AddressSnapshot = {
             chain: id.chain,
             address: id.address,
@@ -2855,9 +2885,6 @@ export class AddressSnapshotService {
               inputValue,
               staleRow.quote,
             ),
-            launchpad,
-            venue,
-            pairCreatedAt,
             honeypot,
             fdvAth,
             providers: supporting,
@@ -2876,6 +2903,7 @@ export class AddressSnapshotService {
               staleAgeMs,
               SNAPSHOT_BONDING_CURVE_REPLAY_MAX_AGE_MS,
             ),
+            ...staleExtras,
             devWallets: staleRow.quote.devWallets ?? null,
             devPctSupply: staleRow.quote.devPctSupply ?? null,
           };
@@ -2993,6 +3021,13 @@ export class AddressSnapshotService {
         ...resolvedQuote,
         devWallets,
         devPctSupply,
+        // Replayable live extras (`rick-compact-card` §10.20.7 T5):
+        // the three values a SWR replay used to lose. Persisted in the
+        // SAME jsonb (no migration, no new column) and served back
+        // only inside the age bound — the curve’s exact pattern.
+        launchpad: snapshot.launchpad,
+        venue: snapshot.venue,
+        pairCreatedAt: snapshot.pairCreatedAt,
       },
       sources,
       providerErrors,
