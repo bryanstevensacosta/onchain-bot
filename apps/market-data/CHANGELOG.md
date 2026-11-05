@@ -29,6 +29,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`launchpad`/`venue`/`pairCreatedAt` vanished on SWR serves
+  (2026-11-04, rick-compact-card §10.20.7 T5):** the three were
+  LIVE-ONLY — `tryServeSwrNow` pinned them to `null` — and
+  `SNAPSHOT_SWR_MIN_AGE_MS` equals the numbers TTL, so at 31 s spacing
+  exactly every second serve is SWR: the card lost the launchpad badge,
+  the chain row and the pair age on half the serves (measured 10 fresh
+  - 10 SWR per token). They now ride the SAME `snapshot_history.quote`
+    jsonb as the curve (no migration) and are served back verbatim while
+    the ROW is inside `SNAPSHOT_EXTRAS_REPLAY_MAX_AGE_MS` (env, default
+    10 min) and each value passes its structural guard
+    (`snapshot/domain/snapshot-extras-replay.ts`: `{id,name,url}` all
+    non-empty; `{dexId, labels[]}`; a parseable date). Past the bound, a
+    legacy row or a corrupt object resolves `null` per field. The serve
+    audit follows: the three moved to
+    `SERVE_AUDIT_REPLAYED_EXTRA_FIELDS` (row clock) and `honeypot` is the
+    only live-only field left. Acceptance (6 rounds × 2 tokens, 31 s):
+    all 6 SWR serves kept USDC `venue`/`pairCreatedAt` and DOGEOWEEN
+    `launchpad: pump-fun`.
+
+- **A quote-side DexScreener pair attributed another token's market
+  numbers (2026-11-04, rick-compact-card §10.20.13 — owner option C):**
+  the discovery pick ignored the pair side, so a mint held on the QUOTE
+  side inherited its base token's `priceUsd`/`fdv`/`marketCap`/
+  `priceChange` — measured on USDC (`EPjFWdd…`): `priceUsd 0.2572`,
+  `fdvUsd 2.21B`, `marketCapUsd 18.16B` (USDC ≈ 1.0) from a Raydium
+  CLMM pool. `selectBestPairSummaryForSlug` now takes the requested
+  address and FILTERS to base-side pairs before the liquidity pick
+  (falling back to the overall best when none exists), and the
+  DexScreener fetcher withholds the six price-derived fields on a
+  quote-side pick while keeping the pair-level facts
+  (`liquidityUsd`, `volume24hUsd`, `volume1hUsd`, `txns1h*`). The tail
+  emits a `dexscreener:side` `providerErrors` note so the card says why
+  those numbers are missing. Live: USDC now serves `priceUsd 1.00096`,
+  `fdvUsd 70.96B`, `marketCapUsd 70.94B` from a base-side pair; USDT
+  prefers its 2.20M base-side pool over a 25.0M quote-side one
+  (`priceUsd 0.9991`). Specs:
+  `provider-quote-pair-side-selection.spec.ts` (8) +
+  `address-snapshot-venue.spec.ts` (+2) + the todo-20 test updated.
+
 - **Dusted PDAs read as launchpads — non-pump mints served
   `launchpad: pump-fun` (2026-11-04, rick-compact-card §10.20.7 T6):**
   the Solana detector treated `account !== null` as a launch. A PDA is

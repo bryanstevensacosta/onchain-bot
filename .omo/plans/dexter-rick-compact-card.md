@@ -1381,17 +1381,55 @@ launchlab-wsol:miss-missing,…,helius:miss-miss` (algunas rondas
   (rondas pares = `stale=true`) — eso es **T5**, no T6; una ronda
   fresca de USDC (ronda 7) sirvió `venue=null` por presupuesto de tail
   (preexistente).
-- **T5 — abierta.** Estabilidad de `launchpad`/`venue`/`pairCreatedAt`/
-  `bondingCurve` entre serves (caché de snapshot de 30 s + productores
-  múltiples). Con T6 cerrado, la mitad "launchpad" ya es determinista
-  para clases sin launchpad (USDC/BONK ⇒ `null` constante); la
-  aceptación de 20 serves con `?cb=<n>` sigue pendiente. **Ojo:** parte
-  de la variación de `venue`/`pairCreatedAt` NO es caché sino la
-  selección de par por liquidez (ver §10.20.13).
-- **Estado git:** T3 = `6280e0be`, T2 = `0eb3bebe`, T1+T4 = `c3ffe87f`
-  (commiteados en `dev`, sin push); T6 en la lane siguiente. El push a
-  `dev` espera a que el bloque T1–T6 cierre completo (cada push dispara
-  deploy de staging).
+- **T5 — CERRADA (2026-11-04, opción A del owner).** La oscilación
+  medida no era caché corrupta: `tryServeSwrNow` sirve cualquier fila
+  de más de `SNAPSHOT_SWR_MIN_AGE_MS` (30 s = TTL de números), y esos
+  tres campos eran LIVE-ONLY (se fijaban a `null` en cada replay). Con
+  31 s de separación eso da exactamente 50 % de serves sin badge/chain
+  row/pair age (10 frescas + 10 SWR por token, medido en la aceptación
+  de T6).
+
+  **Fix (mismo patrón que `bondingCurve`):** los tres viajan en el
+  jsonb de `snapshot_history.quote` (sin migración, sin columna nueva)
+  y se sirven VERBATIM en un replay sólo mientras la fila esté dentro
+  de `SNAPSHOT_EXTRAS_REPLAY_MAX_AGE_MS` (env, default `600_000` = 10
+  min) y cada valor pase su guard estructural
+  (`snapshot/domain/snapshot-extras-replay.ts`):
+  `launchpad` = `{id,name,url}` con strings no vacíos (un objeto a
+  medias anula el TODO: un badge/URL roto es peor que el silencio);
+  `venue` = `{dexId, labels[]}` con dexId no vacío y labels todas
+  string (`[]` es legal); `pairCreatedAt` = string no vacía que parsea
+  como fecha. Fila vieja, fila legacy sin las claves u objeto corrupto
+  ⇒ `null` por campo (el "no medido en este serve" honesto). Cero
+  llamadas extra y el SWR sigue instantáneo. El stale-floor prefiere
+  el valor LIVE y cae al de la fila bajo el mismo tope.
+
+  Semánticamente seguro: `launchpad` es un ORIGEN (un token no
+  "des-lanza"); `venue`/`pairCreatedAt` describen el par que el pick
+  nombró en la fila y el tope de 10 min es el mismo que usa la curva,
+  así que un token migrado no se presenta como actual por más tiempo
+  del que la propia curva permitiría.
+
+  **Audit (T1) actualizado:** los tres pasan a
+  `SERVE_AUDIT_REPLAYED_EXTRA_FIELDS` (reloj `replayedAt`); `honeypot`
+  queda como el ÚNICO campo live-only. Specs:
+  `snapshot-extras-replay.spec.ts` (9: tope, guards, fila legacy) +
+  `address-snapshot-swr.spec.ts` (replay, `null` pasada la ventana,
+  fila corrupta, claves persistidas).
+
+  **Aceptación (2026-11-04, `:4010` con el build T5, 6 rondas × 2
+  tokens, 31 s):** 12/12 serves HTTP 200; las 6 rondas SWR
+  (`stale=true`, rondas pares) conservan `venue`/`pairCreatedAt` de
+  USDC (`raydium` / `2024-08-15T05:21:36.000Z`, idénticos en 6/6
+  serves) y `launchpad=pump-fun` de DOGEOWEEN (6/6). En la línea
+  `swr-now` el `asOf` marca `launchpad`/`venue`/`pairCreatedAt` con el
+  reloj de la FILA (`04:46:44.882Z`) mientras el serve ocurrió a
+  `04:47:44Z` — T5 y T1 integrados.
+
+- **Estado git:** T3 = `6280e0be`, T2 = `0eb3bebe`, T1+T4 = `c3ffe87f`,
+  T6 = `623229c9` (commiteados en `dev`, sin push); T5 y §10.20.13 en
+  commits separados tras `623229c9`. El push a `dev` espera a que el
+  bloque T1–T6 cierre completo (cada push dispara deploy de staging).
 
 ### 10.20.13 Hallazgo nuevo (2026-11-04) — el par "best-liquidity" puede ser del OTRO lado
 
@@ -1417,9 +1455,53 @@ es `pumpswap PUMP/USDC` (`liq 22.165.963`, `vol.h24 2.781.931`,
 `raydium CLMM` ⇒ `venue`/`pairCreatedAt` cambian entre serves **sin que
 la caché de 30 s intervenga**.
 
-Decisión pendiente (owner): (a) restringir el pick a pares con el mint
-en BASE (pierde los pools profundos que cotizan el token), o (b) invertir
-precio/FDV/liquidez cuando el mint está en QUOTE — el volumen/change a
-nivel de par no es invertible, así que (b) deja tres campos con
-semántica ambigua. Ninguna es un one-liner; hasta entonces, una tarjeta
-de un token quote-side no debe compararse con Rick ni usarse como señal.
+**Decisión del owner (2026-11-04): opción C.** Preferir un par con el
+mint en BASE; si no existe, `null` en los campos derivados del precio
+(`priceUsd`, `marketCapUsd`, `fdvUsd`, `dexscreenerFdvUsd`,
+`priceChange1h`, `priceChange24h`) y mantener los hechos del par
+(`liquidityUsd`, `volume24hUsd`, `volume1hUsd`, `txns1h*`) más una nota
+`dexscreener:side` en `providerErrors`. La inversión se descartó: sólo
+es válida si el quote es stable y el volumen/change a nivel de par no
+son invertibles.
+
+**Implementación (2026-11-04):**
+
+1. `selectBestPairSummaryForSlug(pairs, slug, preferredBaseAddress?)`:
+   la preferencia es un FILTRO, no un sort — se queda con los pares que
+   llevan el mint solicitado en `baseToken` y, dentro de ese subset, el
+   de mayor liquidez. Sin ningún par base-side cae al best-liquidity
+   global (un stable sin pool base-side conserva su bloque de mercado).
+   `getBestPairSummaryForChain` pasa la dirección, y las patas de
+   fallback (`search` y `tokens/v1`) también. Preferencia
+   ausente/blanca = comportamiento byte-idéntico al anterior.
+2. El fetcher `dexscreener` marca `baseSide = baseMatch !== null` y
+   anula los seis campos derivados del precio cuando el pick es
+   quote-side; liquidez/volumen/txns siguen sirviendo (son del POOL).
+   Gecko ya aplicaba esta regla (`fdvUsd`/`priceChange*` base-only), así
+   que las dos patas ahora coinciden.
+3. `resolveVenue` devuelve también `source`
+   (`'dexscreener' | 'geckoterminal' | null`); el tail emite
+   `dexscreener:side` sólo cuando el pick vino de DexScreener Y es
+   quote-side ("best DexScreener pair quotes the requested mint — DSC
+   price/FDV/change withheld (no base-side pair)").
+
+**Verificación en vivo (2026-11-04, `:4010`):**
+
+- USDC `EPjFWdd…` fresco: el pick pasó a un par con USDC en BASE ⇒
+  `priceUsd 1.00096`, `fdvUsd 70.96B`, `marketCapUsd 70.94B`,
+  `pairCreatedAt 2024-08-15T05:21:36.000Z`, sin nota (antes:
+  `priceUsd 0.2572`, `fdv 2.21B`, `marketCap 18.16B` del token BASE de
+  un pool Raydium CLMM).
+- USDT `Es9vMF…` fresco: el pool quote-side más profundo tiene 25.0M
+  USD de liquidez y el base-side elegido 2.20M; la tarjeta sirve el
+  base-side (`priceUsd 0.9991`, `fdvUsd 183.7B` sobre
+  `totalSupply 183.84B`, `liquidityUsd 2.199M`, sin nota). Es la prueba
+  de que el filtro manda sobre la profundidad.
+- Specs: `provider-quote-pair-side-selection.spec.ts` (8:
+  preferencia base-side contra un pool quote-side más profundo,
+  base-side más profundo, fallback quote-only, filtro de chain,
+  preferencia blanca, withholding en ambos sentidos) +
+  `address-snapshot-venue.spec.ts` (2: nota presente en quote-side,
+  ausente en base-side) + el test todo-20 actualizado (un pick
+  quote-side ya no sirve `priceUsd`). Suite `apps/market-data`
+  **179 suites / 1558 tests green**, `tsc --noEmit` limpio.

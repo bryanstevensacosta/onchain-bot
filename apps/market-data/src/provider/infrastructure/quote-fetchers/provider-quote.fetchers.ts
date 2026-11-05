@@ -372,13 +372,15 @@ export function buildProviderQuoteFetchers(
         best =
           searched === null
             ? null
-            : selectBestPairSummaryForSlug(searched, slug);
+            : selectBestPairSummaryForSlug(searched, slug, address);
       }
       const tokensInfo = deps.dexscreener.getTokensInfo?.bind(deps.dexscreener);
       if (best === null && typeof tokensInfo === 'function') {
         const infos = await tokensInfo(slug, address);
         best =
-          infos === null ? null : selectBestPairSummaryForSlug(infos, slug);
+          infos === null
+            ? null
+            : selectBestPairSummaryForSlug(infos, slug, address);
       }
       if (best === null) {
         return null;
@@ -410,6 +412,16 @@ export function buildProviderQuoteFetchers(
       if (identity === null) {
         return null;
       }
+      // Quote-side pick (plan §10.20.13): the base tokens' price/FDV/
+      // change are NOT ours. The base-side preference above means this
+      // only happens when NO base-side pair exists at all — then the
+      // non-attributable fields are withheld (null) and the pair-level
+      // facts (liquidity/volume/txns) still serve. Measured pre-fix:
+      // the USDC card carried `priceUsd 0.2572`, `fdvUsd 2.21B`,
+      // `marketCapUsd 18.16B` from the BASE token of a Raydium CLMM
+      // pool. Gecko already applies this exact rule (`fdvUsd` and
+      // `priceChange*` are base-only there); this leg simply caught up.
+      const baseSide = baseMatch !== null;
       // 5-minute bucket (dexter `5M` row). The source MUST be the
       // pumpfun pair: the strict discovery pick is best-liquidity, and
       // for a graduated pump curve that is a migrated pool (Meteora for
@@ -448,21 +460,25 @@ export function buildProviderQuoteFetchers(
           ? txns1h.sells
           : null;
       const quote: Partial<SnapshotQuote> = {
-        priceUsd: toNumber(best.priceUsd),
-        marketCapUsd: toNumber(best.marketCap),
-        fdvUsd: toNumber(best.fdv),
+        // Price-derived fields are BASE-SIDE ONLY (plan §10.20.13):
+        // absent on a quote-side pick, never another token's numbers.
+        priceUsd: baseSide ? toNumber(best.priceUsd) : null,
+        marketCapUsd: baseSide ? toNumber(best.marketCap) : null,
+        fdvUsd: baseSide ? toNumber(best.fdv) : null,
         // Dedicated DSC-leg FDV (dexter plan todo 61): the ONLY source
         // of the null-only seam fallback. `fdvUsd` above stays for the
         // seam's discarded-reported debug-log; this field never lets a
         // foreign leg's reported value masquerade as DSC's.
-        dexscreenerFdvUsd: toNumber(best.fdv),
+        dexscreenerFdvUsd: baseSide ? toNumber(best.fdv) : null,
+        // Pair-level facts stay on EITHER side: the pool's depth,
+        // turnover and txns describe the pair, not one of its tokens.
         liquidityUsd: toNumber(best.liquidityUsd),
         volume24hUsd: toNumber(best.volume24h),
         // 1-hour bucket (dexter `1H` row): pair-level values from the
         // best-liquidity pair only. Absent/non-finite → null (never 0);
         // a real 0 survives. Only this leg writes these four fields.
         volume1hUsd: toNumber(best.volume1hUsd),
-        priceChange1h: toNumber(best.priceChange1h),
+        priceChange1h: baseSide ? toNumber(best.priceChange1h) : null,
         txns1hBuys,
         txns1hSells,
         // 5-minute bucket (dexter `5M` row): pumpfun pair only,
@@ -473,7 +489,7 @@ export function buildProviderQuoteFetchers(
         priceChange5m,
         txns5mBuys,
         txns5mSells,
-        priceChange24h: toNumber(best.priceChange24h),
+        priceChange24h: baseSide ? toNumber(best.priceChange24h) : null,
         symbol: identity.symbol || null,
         name: identity.name || null,
       };

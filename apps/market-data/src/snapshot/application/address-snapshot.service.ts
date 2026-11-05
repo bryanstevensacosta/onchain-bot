@@ -780,6 +780,12 @@ export class AddressSnapshotService {
     readonly pairCreatedAtMs: number | null;
     readonly pairAddress: string | null;
     readonly pairSide: 'base' | 'quote' | null;
+    /**
+     * Which leg produced the pick (§10.20.13 note): only the
+     * DexScreener leg withholds price/FDV/change on a quote-side pair,
+     * so only that leg earns the `dexscreener:side` note.
+     */
+    readonly source: 'dexscreener' | 'geckoterminal' | null;
   }> {
     if (this.dexscreener !== null && this.dexscreener !== undefined) {
       try {
@@ -800,6 +806,7 @@ export class AddressSnapshotService {
               best.quoteToken?.address,
               address,
             ),
+            source: 'dexscreener',
           };
         }
       } catch {
@@ -816,6 +823,7 @@ export class AddressSnapshotService {
         pairCreatedAtMs: null,
         pairAddress: null,
         pairSide: null,
+        source: null,
       };
     }
     try {
@@ -828,6 +836,7 @@ export class AddressSnapshotService {
           pairCreatedAtMs: null,
           pairAddress: null,
           pairSide: null,
+          source: null,
         };
       }
       // Gecko pool creation time (`rick-compact-card` D1): the pick
@@ -838,6 +847,7 @@ export class AddressSnapshotService {
         pairCreatedAtMs: pick.poolCreatedAtMs ?? null,
         pairAddress: nonEmptyTrimmed(pick.poolAddress),
         pairSide: pick.side ?? null,
+        source: 'geckoterminal',
       };
     } catch {
       return {
@@ -845,6 +855,7 @@ export class AddressSnapshotService {
         pairCreatedAtMs: null,
         pairAddress: null,
         pairSide: null,
+        source: null,
       };
     }
   }
@@ -2436,6 +2447,9 @@ export class AddressSnapshotService {
     // ATH-seed plumbing (todo 68): same handoff rule as above.
     let pairAddress: string | null = args.venue.pairAddress;
     let pairSide: 'base' | 'quote' | null = args.venue.pairSide;
+    // Which leg named the pair (§10.20.13 note): only the DexScreener
+    // leg withholds market fields on a quote-side pick.
+    let venueSource: 'dexscreener' | 'geckoterminal' | null = null;
     let devWallets: AddressSnapshot['devWallets'] = null;
     let devPctSupply: number | null = null;
     const devErrors: Record<string, string> = {};
@@ -2459,11 +2473,13 @@ export class AddressSnapshotService {
           readonly pairCreatedAtMs: number | null;
           readonly pairAddress: string | null;
           readonly pairSide: 'base' | 'quote' | null;
+          readonly source: 'dexscreener' | 'geckoterminal' | null;
         } | null;
         venue = resolved?.venue ?? null;
         pairCreatedAtMs = resolved?.pairCreatedAtMs ?? null;
         pairAddress = resolved?.pairAddress ?? null;
         pairSide = resolved?.pairSide ?? null;
+        venueSource = resolved?.source ?? null;
       } else if (slot === 'honeypot') {
         // `null` here is either a runExtra timeout (note already set
         // to the tail-budget text) or an inner catch — the transient
@@ -2537,6 +2553,16 @@ export class AddressSnapshotService {
     // memoized.
     if (honeypotTransient && tailNotes['tail:honeypot'] === undefined) {
       tailNotes['tail:honeypot'] = HONEYPOT_TRANSIENT_NOTE;
+    }
+    // Quote-side pair note (`rick-compact-card` §10.20.13): the
+    // base-side preference could not find a pair holding our mint on
+    // the BASE side, so the DexScreener leg withheld its price/FDV/
+    // change (they describe the pool's BASE token). Say it out loud —
+    // the card may still carry those numbers from another provider,
+    // but never as a DexScreener claim.
+    if (venueSource === 'dexscreener' && pairSide === 'quote') {
+      tailNotes['dexscreener:side'] =
+        'best DexScreener pair quotes the requested mint — DSC price/FDV/change withheld (no base-side pair)';
     }
     const tailMs = Math.round(performance.now() - tailStartedAt);
     // OHLC-derived change (dexter plan todo 33): runs AFTER the tail,

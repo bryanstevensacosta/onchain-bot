@@ -147,6 +147,49 @@ describe('AddressSnapshotService venue plumbing (dexter venue-line)', () => {
     expect(snapshot.venue).toBeNull();
   });
 
+  it('emits dexscreener:side when the best pair QUOTES the mint (§10.20.13)', async () => {
+    const service = await buildService({
+      dexId: 'raydium',
+      labels: ['CLMM'],
+      baseToken: {
+        address: 'pumpCmXweJgJGVT4V9M9tB6VsWTxMTZQV5PiHfVPWU5',
+        name: 'Pump',
+        symbol: 'PUMP',
+      },
+      quoteToken: { address: SOL, name: 'Solana', symbol: 'SOL' },
+    });
+    const snapshot = await service.getSnapshot({
+      chain: 'solana',
+      value: SOL,
+      kindHint: 'token',
+    });
+    // The DexScreener leg withheld its price-derived fields; the card
+    // says so instead of silently missing them.
+    expect(snapshot.providerErrors['dexscreener:side']).toContain(
+      'DSC price/FDV/change withheld',
+    );
+  });
+
+  it('emits NO dexscreener:side note on a base-side pick (§10.20.13)', async () => {
+    const service = await buildService({
+      dexId: 'raydium',
+      labels: ['CLMM'],
+      baseToken: { address: SOL, name: 'Solana', symbol: 'SOL' },
+      quoteToken: {
+        address: 'pumpCmXweJgJGVT4V9M9tB6VsWTxMTZQV5PiHfVPWU5',
+        name: 'Pump',
+        symbol: 'PUMP',
+      },
+    });
+    const snapshot = await service.getSnapshot({
+      chain: 'solana',
+      value: SOL,
+      kindHint: 'token',
+    });
+    expect(snapshot.venue).toEqual({ dexId: 'raydium', labels: ['CLMM'] });
+    expect(snapshot.providerErrors['dexscreener:side']).toBeUndefined();
+  });
+
   it('keeps launchpad and venue independent (dexId never feeds launchpad)', async () => {
     const service = await buildService({ dexId: 'meteoradbc', labels: [] });
     const snapshot = await service.getSnapshot({

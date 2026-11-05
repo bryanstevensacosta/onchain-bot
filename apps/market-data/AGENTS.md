@@ -3114,11 +3114,12 @@ whitespace folded, 128-char cap), `served=` (the normalized
 THREE clocks, never merged:
 
 - `servedAt` — the serve clock. Every value fetched by THIS request,
-  plus the live-only fields that are never persisted (`launchpad`,
-  `venue`, `pairCreatedAt`, `honeypot`).
+  plus `honeypot` — the ONE field that still resolves live on every
+  serve and is never persisted.
 - `replayedAt` — `staleAsOf` of the row a replay served. Every field in
-  `SNAPSHOT_QUOTE_FIELDS` AND `bondingCurve` (persisted inside
-  `snapshot_history.quote` since 2026-10-30).
+  `SNAPSHOT_QUOTE_FIELDS` AND the four persisted-but-not-merged extras
+  (`bondingCurve` since 2026-10-30, `launchpad`/`venue`/
+  `pairCreatedAt` since T5, 2026-11-04 — see REPLAYABLE LIVE EXTRAS).
 - `fdvAth` — its own `at`. The ONE value that can be 9 days old on a
   fresh serve; never stamped with the serve clock.
 
@@ -3128,7 +3129,53 @@ HONESTY: a field is listed only when the snapshot carries a value
 `snapshot-serve-audit.spec.ts` (clock math, sanitation, formatting) +
 `address-snapshot-serve-audit.spec.ts` (the four real paths, all
 adapters stubbed, including an ATH whose stamp differs from the serve).
-Suite 175/1522 green at T1 close (T6 later: 177/1534).
+Suite 175/1522 green at T1 close (T6 later: 177/1534; T5 +
+§10.20.13: 179/1558).
+
+## REPLAYABLE LIVE EXTRAS (rick-compact-card §10.20.7 T5, 2026-11-04) — `launchpad`/`venue`/`pairCreatedAt` ride the row
+
+**The oscillation (measured 2026-11-03/04).** Three fields were
+LIVE-ONLY: `tryServeSwrNow` hard-pinned them to `null`. Because
+`SNAPSHOT_SWR_MIN_AGE_MS` (30 s) equals the numbers TTL, at 31 s
+spacing every second serve is SWR — measured exactly 10 fresh + 10 SWR
+per token over 20 rounds — so half the serves dropped the launchpad
+badge, the chain row and the pair age. That is T5, not cache
+corruption.
+
+**The fix (owner option A).** Mirror `snapshot-bonding-curve-replay.ts`:
+persist the three values inside the SAME `snapshot_history.quote` jsonb
+(NO migration, NO new column) and serve them back VERBATIM on a replay,
+only while the ROW is inside `SNAPSHOT_EXTRAS_REPLAY_MAX_AGE_MS` (env,
+default `600_000` = 10 min) and each value passes a structural guard
+(`snapshot/domain/snapshot-extras-replay.ts`):
+
+- `launchpad` — `{ id, name, url }`, all non-empty strings (pinned
+  contract, `launchpad-info.ts`). A half-valid brand row nulls the
+  WHOLE object (a broken badge/URL is worse than silence).
+- `venue` — `{ dexId, labels[] }`, non-empty dex id, every label a
+  string; `labels: []` is legal.
+- `pairCreatedAt` — non-empty string that parses as a date (the
+  renderer formats an age from it).
+
+Past the bound, a legacy row without the keys, or a corrupt object →
+`null` per field (the honest "not measured this serve" state). Zero
+extra calls, SWR stays instant.
+
+Why replaying is semantically safe: `launchpad` is an ORIGIN (a token
+does not un-launch); `venue`/`pairCreatedAt` describe the pair the pick
+named at row time, and the 10-min bound is the same one the curve uses,
+so a migrated token cannot be presented as current for longer than the
+curve itself would be.
+
+The three also keep a REAL clock: `SERVE_AUDIT_REPLAYED_EXTRA_FIELDS`
+now lists them, so a replayed serve stamps `replayedAt` instead of
+pretending they were measured now (`honeypot` is the only field left in
+`SERVE_AUDIT_LIVE_FIELDS`). The stale-floor path prefers the LIVE
+value and falls back to the row's copy under the same bound.
+
+Specs: `snapshot-extras-replay.spec.ts` (age bound, guards, legacy
+rows) + `address-snapshot-swr.spec.ts` (replay, past-bound nulls,
+corrupt-row nulls, persist keys). Suite 179/1558 green.
 
 ## LAUNCHPAD DETECTOR (rick-compact-card §10.20.7 T6, 2026-11-04) — existence is NOT evidence
 
@@ -3178,14 +3225,39 @@ the tail's `resolveLaunchpad`); both read the same underlying account
 state, so `verdict=` is identical. Two calls is pre-existing behavior,
 not new.
 
-**Known adjacent defect (NOT fixed here — owner decision, plan
-§10.20.13).** The quote-side identity fix (todo 20) resolves WHICH
-token the best pair describes, but the market values are still read
-from `best` verbatim (`priceUsd`, `fdv`, `liquidityUsd`,
-`volume24hUsd`, `priceChange*`). When the requested mint sits on the
-QUOTE side — USDC in the `PUMP/USDC` pumpswap pool, the largest-liquidity
-pair for that mint (22.1M USD) — the card serves PUMP's price/FDV/volume
-under the USDC address (`priceUsd 0.003899`, `fdvUsd 277M` against a
-`totalSupply` of 71.1B USDC). Inverting price alone would not fix the
-pair-level volume/change, so this needs a decision (base-side-only pick
-vs quote-side inversion) before any code change.
+**Quote-side pairs (FIXED, plan §10.20.13, 2026-11-04 — owner option
+C).** The todo-20 fix resolved WHICH token the pair describes, but the
+market values were still read from `best` verbatim, so a quote-side
+pick served the pool's BASE token numbers under our address — measured
+on the `:4010` build: the USDC card carried `priceUsd 0.2572`,
+`fdvUsd 2.21B`, `marketCapUsd 18.16B` (USDC ≈ 1.0) from a Raydium CLMM
+pool where USDC was the quote side. Two rules now:
+
+1. **Selection prefers a BASE-side pair**
+   (`selectBestPairSummaryForSlug(pairs, slug, preferredBaseAddress?)`),
+   then max liquidity within that subset. The preference is a FILTER,
+   not a sort, so a stable/major with no base-side pool still gets its
+   market block (falls back to the overall best-liquidity pair).
+   `getBestPairSummaryForChain` passes the requested address; the
+   `search`/`tokens/v1` fallback legs pass it too.
+2. **Withholding on a quote-side pick**: `priceUsd`, `marketCapUsd`,
+   `fdvUsd`, `dexscreenerFdvUsd`, `priceChange1h` and `priceChange24h`
+   resolve `null`. The pair-level facts — `liquidityUsd`, `volume24hUsd`,
+   `volume1hUsd`, `txns1h*` — still serve: they describe the POOL, not
+   one of its tokens. Gecko already worked this way (base-only
+   `fdvUsd`/`priceChange*`), so the two legs now agree.
+
+When the pick IS quote-side the tail emits a `providerErrors`
+`dexscreener:side` note ("best DexScreener pair quotes the requested
+mint — DSC price/FDV/change withheld (no base-side pair)"), so the card
+says out loud why those numbers are missing (another provider may still
+fill them; it is never a DexScreener claim).
+
+Live confirmation (2026-11-04, `:4010`): a fresh USDC serve now picks
+the Raydium CLMM pair that holds USDC on the BASE side —
+`priceUsd 1.00096`, `fdvUsd 70.96B`, `marketCapUsd 70.94B`,
+`pairCreatedAt 2024-08-15T05:21:36.000Z`, no note. Specs:
+`provider-quote-pair-side-selection.spec.ts` (base-side preference,
+deepest base-side, quote-only fallback, chain filter, blank preference,
+withholding both ways) + the updated
+`provider-quote-pair-side.spec.ts`.

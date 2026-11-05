@@ -164,7 +164,10 @@ describe('dexscreener quote fetcher side verification (plan todo 20)', () => {
     expect(quote?.symbol).toBe('USDC');
     expect(quote?.symbol).not.toBe('PUMP');
     expect(quote?.name).toBe('USD Coin');
-    expect(quote?.priceUsd).toBe(0.9998);
+    // §10.20.13: the pair's `priceUsd` describes its BASE token (PUMP
+    // here), so a quote-side pick withholds it — see
+    // `provider-quote-pair-side-selection.spec.ts` for the full contract.
+    expect(quote?.priceUsd).toBeNull();
   });
 
   it('base-side mint still resolves the BASE identity', async () => {

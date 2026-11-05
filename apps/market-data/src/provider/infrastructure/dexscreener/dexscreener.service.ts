@@ -425,7 +425,7 @@ export class DexScreenerService extends DataProviderPort {
     const slug = resolveDexScreenerSlug(chain);
     if (slug === null) return null;
     const pairs = await this.getPairsByChain(slug, address);
-    return selectBestPairSummaryForSlug(pairs, slug);
+    return selectBestPairSummaryForSlug(pairs, slug, address);
   }
 }
 
@@ -436,20 +436,47 @@ export class DexScreenerService extends DataProviderPort {
  * the same belt-and-suspenders `chainId === slug` filter before the
  * best-liquidity pick). Pure, never throws: empty/missing/foreign
  * input resolves `null`.
+ *
+ * BASE-SIDE PREFERENCE (`rick-compact-card` §10.20.13, 2026-11-04):
+ * when the caller names the requested mint, pairs that hold it on the
+ * BASE side win over deeper quote-side pools. `priceUsd`/`fdv`/
+ * `marketCap`/`priceChange` describe the BASE token, so a quote-side
+ * pick would attribute another token's market numbers to our address —
+ * measured: the USDC card served `priceUsd 0.2572` (USDC ≈ 1.0) from a
+ * Raydium CLMM pool. The preference is a FILTER, not a sort: the
+ * deepest base-side pair wins; only when NO base-side pair exists does
+ * the pick fall back to the overall best (the fetcher withholds the
+ * non-attributable fields in that case). Absent/blank preference keeps
+ * the previous byte-identical behavior.
  */
 export function selectBestPairSummaryForSlug(
   pairs: ReadonlyArray<DexScreenerPair> | null | undefined,
   slug: string,
+  preferredBaseAddress?: string | null,
 ): DexScreenerPairSummary | null {
   if (!Array.isArray(pairs) || pairs.length === 0) return null;
   const list = pairs as ReadonlyArray<DexScreenerPair>;
   const scoped = list.filter((pair) => pair.chainId === slug);
   if (scoped.length === 0) return null;
 
-  const best = scoped.reduce((acc, p) => {
+  const wanted =
+    typeof preferredBaseAddress === 'string'
+      ? preferredBaseAddress.trim().toLowerCase()
+      : '';
+  let candidates = scoped;
+  if (wanted !== '') {
+    const baseSide = scoped.filter(
+      (pair) =>
+        typeof pair.baseToken?.address === 'string' &&
+        pair.baseToken.address.toLowerCase() === wanted,
+    );
+    if (baseSide.length > 0) candidates = baseSide;
+  }
+
+  const best = candidates.reduce((acc, p) => {
     const liq = p.liquidity?.usd ?? 0;
     return liq > (acc.liquidity?.usd ?? 0) ? p : acc;
-  }, scoped[0]);
+  }, candidates[0]);
 
   return toPairSummary(best);
 }
