@@ -1505,3 +1505,181 @@ son invertibles.
   ausente en base-side) + el test todo-20 actualizado (un pick
   quote-side ya no sirve `priceUsd`). Suite `apps/market-data`
   **179 suites / 1558 tests green**, `tsc --noEmit` limpio.
+
+## 10.21 Hallazgo nuevo (2026-11-07) — `Token not found` en un token de minutos (MAGGIE)
+
+Reporte del owner: el preview de dexter devuelve
+
+```text
+No resolution for 8rHoAfpdE89bi1SRRKaYUWfng3YpntoxZQyEQy9GPmZV: Token not found
+```
+
+mientras Rick pinta tarjeta completa del mismo mint (`🆕💊 Gargantuan Cat
+[58.2K/46%] $MAGGIE`, `USD 0.00005916`, `FDV 58.2K ⇨ 58.2K (now!)`,
+`Vol 75.9K ⋅ Age: 7m`, `1H: 46.1% 🅑 1.1K Ⓢ 787`, `TH 3.8⋅3.5⋅3.4⋅2.4⋅2.3
+[24%]`, `Total 596`, PVP). **Nada implementado**: el bloque T1–T6 sigue
+siendo lo aprobado; T7–T10 de §10.21.4 son propuestas que esperan OK.
+
+### 10.21.1 Origen exacto del texto (code-verified)
+
+No es un 404 ni una caída: es la etiqueta de resolución de dexter, que
+viaja con **HTTP 200**.
+
+1. Frontend: `apps/frontend/src/pages/dexter/preview-section.tsx:281` y
+   `live-editor-section.tsx:439` componen
+   `` `No resolution for ${address}: ${error}` ``.
+2. Ambas superficies usan `usePreviewTemplate` →
+   `POST /dexter-api/api/dexter/templates/preview`.
+3. Dexter `PreviewTemplateUseCase` llama a `resolveDetailed` cuando el
+   request trae `address` (no `token`).
+4. Veredicto `not-found` → `preview-template.use-case.ts:206` devuelve
+   `{ error: 'Token not found', address }`. El controller HTTP
+   `gateway/api/http/dexter.controller.ts:66` responde
+   `{ error: 'Token not found' }` **sin `address`** — misma etiqueta,
+   payload distinto (asimetría real; cualquier T8 debe llevar `address`
+   en AMBAS superficies).
+
+El literal `Token not found` existe en tres sitios; el que llega a esta
+pantalla es el del preview/dexter (el copy `No resolution for` sólo vive
+en las páginas de dexter). El legado `backend/src/telegram/
+chain-dexter-bot/api/http/chain-dexter.controller.ts:15` no participa.
+
+### 10.21.2 Las cinco puertas que producen `not-found`
+
+`apps/dexter-onchain-bot/src/scan/application/pipeline/
+token-scan.pipeline.ts` (specs en `token-scan-pending.spec.ts`):
+
+| #   | Condición                                                                                           | Código                                                                                                                                                                                                                                                                                                                                                                        |
+| --- | --------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1   | `status: 'ready'` pero SIN identidad (`symbol` y `name` ambos `null`)                               | `hasIdentity` = OR (`:80-85`); el branch de chain cae a `not-found` (`:135-148`) y el sweep también (`:170-237`). En el sweep `sawPending` SÓLO cuenta `snapshot.status === 'pending'` (`:167-174`): un shell `ready` sin identidad **ni siquiera** cuenta como pending, así que cero hits = `not-found` (`:230-233`). **Spec que lo PINea**: `token-scan-pending.spec.ts:73` |
+| 2   | `MarketDataClient` devuelve `null`: fetch lanza, non-2xx (401/403/429/5xx), body no-JSON, o timeout | `market-data.client.ts:458` (URL), `:482-485` (non-2xx → warn + null), `:535-539` (throw → null); timeout default **10 s** (`:11`, `:460-465`). **Hazard medido**: `Number('') === 0` y sólo `NaN` cae al default ⇒ `MARKET_DATA_TIMEOUT_MS=` vacío o `0` aborta TODAS las llamadas al instante                                                                               |
+| 3a  | `status: 'invalid'` por existence gate `missing`                                                    | gate `address-snapshot.service.ts:1497-1504` → `buildInvalidCard` (`:1849-1860`)                                                                                                                                                                                                                                                                                              |
+| 3b  | `status: 'invalid'` por pending aging (N=3 pendings / 10 min)                                       | `address-snapshot.service.ts:2941-2966`; defaults `SNAPSHOT_PENDING_AGING_N=3` / `WINDOW=600_000` (`snapshot/domain/snapshot-latency.ts:67-70`); sólo corre dentro de `quoteFailed && devWallets === null` (`:2871`)                                                                                                                                                          |
+| 4   | `status: 'pending'`                                                                                 | **No** produce `not-found`: dexter lo mapea a `{ error: 'Token pending — retry shortly', address, pending: true }` (`preview-template.use-case.ts:211-217`; `dexter.controller.ts:71-77`). El frontend pinta `Token data pending for … — retry shortly` (preview-section:279-280, live-editor:437-438)                                                                        |
+
+**El agujero concreto** es el #1: market-data sólo emite `pending` cuando
+`quoteFailed && devWallets === null`, y `quoteFailed = outcome.allFailed
+&& derivedChange24h === null` (`address-snapshot.service.ts:2720`,
+status en `:3009`). Un shell con **algún** proveedor respondiendo (aunque
+no dé identidad) sale `ready`; dexter lo colapsa a `not-found` porque
+`hasIdentity` es la ÚNICA condición de resolución. `pending` nunca se
+evalúa para ese caso (`:145` / `:172` sólo miran `status === 'pending'`).
+
+**La puerta #3b importa para T7**: un mint EXISTENTE que penda 3 veces en
+10 min se convierte en `invalid` y vuelve a `Token not found` sin ningún
+fallo nuevo de proveedor. Cualquier política "ready sin identidad →
+pending" debe decidir si participa del aging (si vive en market-data) o
+si queda fuera de él (si se sintetiza en dexter) — ver §10.21.4.
+
+**Identidad vacía**: `hasIdentity` compara `!== null`, no "no vacío"
+(`''` cuenta como identidad). El fast path normaliza con
+`nonEmptyString`, pero el merge del fan-out no lo garantiza; si la
+política es "vacío = sin identidad" hay que cambiar el predicado, no
+sólo el mapeo.
+
+Matiz de superficie: `resolve()` colapsa `pending` a `null`
+(`token-scan.pipeline.ts:117-125`, decisión todo 19a), así que cualquier
+cambio del bucket pending afecta al preview y a `GET /dexter/token`
+**pero no al bot de Telegram**, que mantiene su mensaje genérico.
+
+### 10.21.3 Evidencia (2026-11-07 20:18 AST / 2026-11-08 00:18Z)
+
+- MAGGIE resuelve **ahora** en local `:4010` (HTTP 200, 4.4 s):
+  `status ready`, `degraded true`, `symbol MAGGIE`, `name Gargantuan Cat`,
+  `priceUsd 0.0001087`, `fdvUsd 105 783`, `launchpad pump-fun`,
+  `venue pumpswap`, `pairCreatedAt 2026-11-08T00:01:24.000Z`, `sources
+[dexscreener, geckoterminal, solana-rpc, solana-holders]`.
+- `GET :4060/dexter/token` y staging `:4061` (Tailscale
+  `cryptoganster.tailf01c61.ts.net`) devuelven la misma identidad/precio.
+- **El endpoint exacto que falló** responde texto hoy:
+  `POST http://localhost:4060/api/dexter/templates/preview` con
+  `{address, draft:{command:'ca', bodyMarkdown:'{{symbol}} | {{name}} |
+{{priceUsd}}'}}` → `201`, 25 ms, `text: "MAGGIE | Gargantuan Cat |
+0.0001061"`.
+- 4 tokens pump recién creados (GeckoTerminal `new_pools`, ~46 s de
+  edad) → los 4 `ready` con symbol/precio; 2 sólo con
+  `sources: [onchain-direct]` (sin DexScreener/Gecko). El fast path
+  on-chain **ya cubre** parte de la ventana de nacimiento.
+- **Atribución no concluyente (null honesto):** staging market-data no
+  registró ninguna petición de MAGGIE entre 00:00 y 00:15Z (sólo las de
+  mi control a las 00:18Z), y el log local `.logs/market-data.log` fue
+  truncado a las 20:16 AST, perdiendo la ventana del fallo. No se puede
+  probar cuál de las puertas #1/#2/#3 fue.
+- **Defecto latente medido:** el contenedor staging de dexter tiene
+  `MARKET_DATA_TIMEOUT_MS=2000` (`docker exec … printenv`), no el
+  default documentado de 10 000 (`apps/dexter-onchain-bot/AGENTS.md`
+  §ENV: el 2 s antiguo truncaba cold scans en `not-found`). No está
+  probado que fuera la causa de este caso, pero reproduce el mismo
+  síntoma para cualquier cold resolve > 2 s. nginx `/dexter-api/` corta
+  a 10 s (`apps/frontend/nginx.conf:376-377`).
+
+### 10.21.4 Propuestas (T7–T10) — NO implementadas, requieren OK
+
+| ID      | Cambio                                                                                                                                                   | App                 | Coste / riesgo                                                                                                                                                                    |
+| ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **T7**  | `ready` sin identidad → `pending` (copy "retry shortly", nunca `Token not found` para un mint existente)                                                 | dexter pipeline     | Cambio de POLÍTICA, no bug-fix de una línea: flipea el pin `token-scan-pending.spec.ts:73` y hay que justificar el nuevo contrato. El bot no cambia (`resolve()` colapsa pending) |
+| **T8**  | Distinguir cliente-null (timeout / non-2xx) de `not-found` con una variante `unavailable` + copy propio ("market-data no disponible — reintenta")        | dexter (wire)       | Toca el byte-contract congelado de `not-found` (plan `dexter-deploy-and-frontend.md`); decisión del owner. Añadir clave nueva, NO reescribir `not-found`                          |
+| **T9**  | Extender el fast path `onchain-direct` para garantizar identidad+precio desde curva pump/Metaplex en el primer minuto (hoy 2/4 frescos ya resuelven así) | market-data         | Depende de RPC/Metaplex; caro en latencia si se hace síncrono en todos los serves. Medir antes                                                                                    |
+| **T10** | Alinear timeouts: staging dexter 2000 → ≥10 000, y `proxy_read_timeout` ≥ timeout del cliente                                                            | env staging + nginx | Sólo mitiga timeouts; no arregla la falta de identidad. Cambio de operador (`.env.staging`), no de código                                                                         |
+
+**Recomendación:** T7 + T9 para cerrar la ventana real y el copy
+mentiroso; T10 como higiene inmediata de staging; T8 sólo si el owner
+quiere señal operativa diferenciada.
+
+**Aceptación propuesta (cuando se apruebe):**
+
+- T7: spec nuevo `ready` sin identidad → `pending` + actualización
+  razonada del pin `:73`; live: mint de < 2 min conocido → el preview
+  responde `pending`, nunca `Token not found`, hasta que aparezca la
+  identidad.
+- T9: ≥4 tokens de `new_pools` con < 2 min resuelven `ready` con
+  symbol+price desde `onchain-direct` (sin DexScreener/Gecko).
+- T10: `printenv MARKET_DATA_TIMEOUT_MS` ≥ 10000 en staging; cold
+  resolve medido por debajo del timeout.
+
+### 10.21.5 Por qué Rick sí (asimetría de fuente, inferida)
+
+Los campos de la tarjeta de Rick (curva/progreso `46%`, dev `0%`,
+`Fresh 1D/7D`, `PVP matches`, `first @ 58.2K`) apuntan al índice nativo
+de pump.fun (mint + curva + trades): conoce el token desde el bloque 0.
+Nuestro camino depende de indexación de terceros (DexScreener /
+GeckoTerminal), metadata Metaplex y un existence gate propio; en los
+primeros minutos el par puede no estar indexado y, si además
+market-data excede el timeout, el cliente devuelve `null` → `not-found`.
+La captura de Rick es de ~7 m de edad; nuestra primera lectura buena es
+de ~16-17 m. **Inferencia, no verificado en el código de Rick** (es
+cerrado); los docs públicos no detallan su fuente.
+
+### 10.21.6 Revisión high-accuracy (2026-11-07) — qué se corrigió
+
+Ronda 1, contra código y evidencia live:
+
+1. **"Es un fix de una línea" — FALSO.** El pin
+   `token-scan-pending.spec.ts:73` fija `ready` sin identidad →
+   `not-found` como decisión (todo 19a). T7 es cambio de política con
+   spec que se flipea a propósito, no un bug-fix.
+2. **`hasIdentity` es OR, no AND** (`symbol !== null || name !== null`,
+   `:80-85`). Un token con sólo nombre resuelve.
+3. **`pending` no es "cualquier miss"**: exige `outcome.allFailed &&
+derivedChange24h === null` (`:2721`). Un shell parcial con un
+   proveedor OK es `ready` — por eso el #1 es el agujero real.
+4. **No se puede atribuir la puerta exacta**: staging market-data sin
+   tráfico en la ventana y log local truncado. El plan NO afirma causa
+   única; documenta las cuatro y marca #1/#2 como las probables.
+5. **Staging dexter corre con `MARKET_DATA_TIMEOUT_MS=2000`**, no 10 s
+   (hecho medido, no hipótesis). Se documenta como defecto latente; no
+   se afirma que causara este fallo.
+6. **La fuente de Rick es inferencia**, no code-verified; queda marcada
+   como tal.
+7. **T7 no toca el bot**: `resolve()` colapsa `pending` a `null`
+   (`:117-125`); sólo preview y `GET /dexter/token` cambian de copy.
+
+**No probado / fuera de alcance:** no hay reproducción pre-fix (no se
+conserva el binario ni logs de la ventana); no se midió la latencia
+staging de un cold resolve de token recién nacido; no se auditó el
+`.env.staging` completo (sólo las dos variables citadas); el seed/body
+del template y la activación siguen siendo del owner.
+
+**Estado git:** sin cambios de código; HEAD `8d8248d3` en `dev`
+(§10.20.13). Este hallazgo es sólo documento hasta que el owner apruebe
+T7–T10.
