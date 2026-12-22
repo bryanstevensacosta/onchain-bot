@@ -2,7 +2,9 @@ import {
   BadRequestException,
   Inject,
   Injectable,
+  Logger,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { SCAN_PIPELINE } from '@/scan/domain/ports/scan-pipeline.port';
 import type { ResolvedToken } from '@/scan/domain/ports/scan-pipeline.port';
@@ -22,6 +24,7 @@ import {
   validateCommand,
 } from '../domain/message-template.validators';
 import type { MessageTemplateRepository } from '../domain/ports/message-template.repository';
+import { PreviewSnapshotRepository } from '../domain/ports/preview-snapshot.repository';
 
 /**
  * Minimal pipeline surface the preview needs. The `SCAN_PIPELINE` token
@@ -112,6 +115,8 @@ const CHART_COMMANDS: ReadonlySet<string> = new Set(['c', 'cc']);
  */
 @Injectable()
 export class PreviewTemplateUseCase {
+  private readonly logger = new Logger(PreviewTemplateUseCase.name);
+
   public constructor(
     @Inject(SCAN_PIPELINE)
     private readonly pipeline: PreviewScanPipeline,
@@ -123,6 +128,8 @@ export class PreviewTemplateUseCase {
     private readonly templates: MessageTemplateRepository,
     private readonly renderer: TemplateRendererService,
     private readonly displays: DisplayResolverService,
+    @Optional()
+    private readonly previewSnapshots?: PreviewSnapshotRepository | null,
   ) {
     // The display catalog backs `{{chainDisplay}}` renders through the
     // renderer graph; holding the instance documents the render path
@@ -224,6 +231,19 @@ export class PreviewTemplateUseCase {
     };
     try {
       const rendered = this.renderer.render(body, values, command);
+      if (hasAddress && this.previewSnapshots) {
+        try {
+          await this.previewSnapshots.saveLatest({
+            address: (input.address as string).trim(),
+            timeframe: input.timeframe ?? null,
+            token,
+          });
+        } catch (persistErr) {
+          this.logger.warn(
+            `Failed to persist latest preview snapshot: ${persistErr instanceof Error ? persistErr.message : String(persistErr)}`,
+          );
+        }
+      }
       return {
         text: rendered.text,
         truncated: rendered.truncated,

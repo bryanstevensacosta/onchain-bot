@@ -10,6 +10,7 @@ import type {
   CreateMessageTemplateBody,
   DisplayMapView,
   MessageTemplateView,
+  PlaceholdersPreviewView,
   PlaceholdersView,
   PreviewTemplateBody,
   PreviewTemplateOutput,
@@ -35,6 +36,9 @@ export const dexterKeys = {
   template: (id: string) => ['dexter', 'template', id] as const,
   placeholders: (command: string) =>
     ['dexter', 'placeholders', command] as const,
+  placeholdersPreviewAll: ['dexter', 'placeholders-preview'] as const,
+  placeholdersPreview: (command: string) =>
+    ['dexter', 'placeholders-preview', command] as const,
   displayMaps: ['dexter', 'display-maps'] as const,
 };
 
@@ -103,6 +107,14 @@ export async function fetchPlaceholders(
 ): Promise<PlaceholdersView> {
   return httpGet<PlaceholdersView>(
     ENDPOINTS.dexter.placeholdersByCommand(command),
+  );
+}
+
+export async function fetchPlaceholdersPreview(
+  command: string,
+): Promise<PlaceholdersPreviewView> {
+  return httpGet<PlaceholdersPreviewView>(
+    ENDPOINTS.dexter.placeholdersPreviewByCommand(command),
   );
 }
 

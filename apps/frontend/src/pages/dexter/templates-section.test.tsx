@@ -21,6 +21,7 @@ vi.mock('@/entities/dexter', async (importOriginal) => {
     useActivateTemplate: vi.fn(),
     usePreviewTemplate: vi.fn(),
     usePlaceholders: vi.fn(),
+    usePlaceholdersPreview: vi.fn(),
     useDisplayMaps: vi.fn(),
     useCreateDisplayMap: vi.fn(),
     useUpdateDisplayMap: vi.fn(),
@@ -116,6 +117,32 @@ function mockAllHappy() {
     isPending: false,
     isError: false,
   } as unknown as ReturnType<typeof dexter.usePlaceholders>);
+  vi.mocked(dexter.usePlaceholdersPreview).mockReturnValue({
+    data: {
+      command: 'ca',
+      snapshot: null,
+      placeholders: [
+        {
+          key: 'symbol',
+          type: 'string',
+          nullable: false,
+          example: 'BONK',
+          previewValue: null,
+          displayMapKeys: [],
+        },
+        {
+          key: 'devLine',
+          type: 'string',
+          nullable: true,
+          example: '',
+          previewValue: null,
+          displayMapKeys: [],
+        },
+      ],
+    },
+    isPending: false,
+    isError: false,
+  } as unknown as ReturnType<typeof dexter.usePlaceholdersPreview>);
   vi.mocked(dexter.useDisplayMaps).mockReturnValue({
     data: [
       {
@@ -180,6 +207,11 @@ describe('DexterPage template management (Lane B)', () => {
       isPending: false,
       isError: true,
     } as unknown as ReturnType<typeof dexter.usePlaceholders>);
+    vi.mocked(dexter.usePlaceholdersPreview).mockReturnValue({
+      data: undefined,
+      isPending: false,
+      isError: true,
+    } as unknown as ReturnType<typeof dexter.usePlaceholdersPreview>);
     vi.mocked(dexter.useDisplayMaps).mockReturnValue({
       data: undefined,
       isPending: false,

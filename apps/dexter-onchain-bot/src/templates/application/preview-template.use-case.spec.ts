@@ -491,4 +491,110 @@ describe('PreviewTemplateUseCase (todo 7 dry-run preview)', () => {
       expect(source).not.toMatch(/sendMessage/);
     }
   });
+
+  it('persists latest snapshot on resolved address BEFORE returning, skips token path and unresolved outcomes, and degrades best-effort on DB errors', async () => {
+    const events: string[] = [];
+    const saveLatest = jest.fn(async () => {
+      events.push('saveLatest');
+      return {
+        id: 'latest',
+        address: SOL_ADDRESS,
+        chain: 'solana',
+        symbol: 'SOL',
+        timeframe: '5m',
+        token: TOKEN,
+        updatedAt: new Date(),
+      };
+    });
+    const templates = new InMemoryMessageTemplateRepository();
+    const mapRepo = new InMemoryDisplayMapRepository();
+    const displays = new DisplayResolverService(mapRepo);
+    await displays.refresh();
+    const renderer = new TemplateRendererService(displays);
+    const snapshotRepo = {
+      findLatest: jest.fn(async () => null),
+      saveLatest,
+    };
+
+    const useCase = new PreviewTemplateUseCase(
+      resolvedPipeline(),
+      templates,
+      renderer,
+      displays,
+      snapshotRepo,
+    );
+
+    const ok = await useCase.execute({
+      draft: { command: 'c', bodyMarkdown: '{{symbol}} {{timeframe}}' },
+      address: SOL_ADDRESS,
+      timeframe: '5m',
+    });
+    events.push('returned');
+    expect(isResult(ok)).toBe(true);
+    expect(events).toEqual(['saveLatest', 'returned']);
+    expect(saveLatest).toHaveBeenCalledTimes(1);
+    expect(saveLatest).toHaveBeenCalledWith({
+      address: SOL_ADDRESS,
+      timeframe: '5m',
+      token: expect.objectContaining({ address: SOL_ADDRESS, symbol: 'SOL' }),
+    });
+
+    // Frozen-token keystroke path must NOT overwrite persisted snapshot.
+    await useCase.execute({
+      draft: { command: 'ca', bodyMarkdown: '{{symbol}}' },
+      token: TOKEN,
+    });
+    expect(saveLatest).toHaveBeenCalledTimes(1);
+
+    // Unresolved outcomes must NOT overwrite persisted snapshot.
+    for (const status of [
+      'not-found',
+      'ambiguous',
+      'invalid',
+      'pending',
+    ] as const) {
+      const outcome: ResolveOutcome =
+        status === 'ambiguous'
+          ? { status, address: SOL_ADDRESS, candidates: ['solana:x'] }
+          : status === 'invalid'
+            ? { status, address: SOL_ADDRESS, reason: 'bad' }
+            : { status, address: SOL_ADDRESS };
+      const failingPipe: PreviewScanPipeline = {
+        resolveDetailed: jest.fn(async () => outcome),
+      };
+      const uc = new PreviewTemplateUseCase(
+        failingPipe,
+        templates,
+        renderer,
+        displays,
+        snapshotRepo,
+      );
+      await uc.execute({
+        draft: { command: 'ca', bodyMarkdown: '{{symbol}}' },
+        address: SOL_ADDRESS,
+      });
+    }
+    expect(saveLatest).toHaveBeenCalledTimes(1);
+
+    // Transient DB failure must NOT break dry-run preview response.
+    const rejectingRepo = {
+      findLatest: jest.fn(async () => null),
+      saveLatest: jest.fn(async () => {
+        throw new Error('relation dexter_preview_snapshots does not exist');
+      }),
+    };
+    const resilientUc = new PreviewTemplateUseCase(
+      resolvedPipeline(),
+      templates,
+      renderer,
+      displays,
+      rejectingRepo,
+    );
+    const resilientResult = await resilientUc.execute({
+      draft: { command: 'ca', bodyMarkdown: '{{symbol}}' },
+      address: SOL_ADDRESS,
+    });
+    expect(isResult(resilientResult)).toBe(true);
+    expect(rejectingRepo.saveLatest).toHaveBeenCalledTimes(1);
+  });
 });

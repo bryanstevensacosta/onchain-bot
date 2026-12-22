@@ -6,6 +6,7 @@ import {
   dexterKeys,
   fetchDisplayMaps,
   fetchPlaceholders,
+  fetchPlaceholdersPreview,
   updateDisplayMap,
 } from '../api/dexter-queries';
 
@@ -13,6 +14,15 @@ export function usePlaceholders(command: string) {
   return useQuery({
     queryKey: dexterKeys.placeholders(command),
     queryFn: () => fetchPlaceholders(command),
+    enabled: !!command,
+    refetchInterval: 30_000,
+  });
+}
+
+export function usePlaceholdersPreview(command: string) {
+  return useQuery({
+    queryKey: dexterKeys.placeholdersPreview(command),
+    queryFn: () => fetchPlaceholdersPreview(command),
     enabled: !!command,
     refetchInterval: 30_000,
   });
@@ -34,6 +44,9 @@ function useInvalidateDisplayMaps() {
   const client = useQueryClient();
   return () => {
     void client.invalidateQueries({ queryKey: dexterKeys.displayMaps });
+    void client.invalidateQueries({
+      queryKey: dexterKeys.placeholdersPreviewAll,
+    });
   };
 }
 

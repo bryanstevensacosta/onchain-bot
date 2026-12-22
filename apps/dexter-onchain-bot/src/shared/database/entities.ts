@@ -1,6 +1,7 @@
 import { DisplayMapOrmEntity } from '../../templates/infrastructure/persistence/typeorm/display-map.orm-entity';
 import { LaunchpadOverrideOrmEntity } from '../../templates/infrastructure/persistence/typeorm/launchpad-override.orm-entity';
 import { MessageTemplateOrmEntity } from '../../templates/infrastructure/persistence/typeorm/message-template.orm-entity';
+import { PreviewSnapshotOrmEntity } from '../../templates/infrastructure/persistence/typeorm/preview-snapshot.orm-entity';
 
 /**
  * DEXTER_PERSISTED_ENTITIES — TypeORM entities owned by dexter-onchain-bot.
@@ -16,4 +17,9 @@ import { MessageTemplateOrmEntity } from '../../templates/infrastructure/persist
  */
 export const DEXTER_PERSISTED_ENTITIES: Array<
   new (...args: never[]) => object
-> = [DisplayMapOrmEntity, LaunchpadOverrideOrmEntity, MessageTemplateOrmEntity];
+> = [
+  DisplayMapOrmEntity,
+  LaunchpadOverrideOrmEntity,
+  MessageTemplateOrmEntity,
+  PreviewSnapshotOrmEntity,
+];

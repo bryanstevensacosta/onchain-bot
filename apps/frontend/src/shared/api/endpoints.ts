@@ -329,6 +329,10 @@ export const ENDPOINTS = {
     templatePreview: dexterPath('/api/dexter/templates/preview'),
     placeholdersByCommand: (command: string) =>
       dexterPath(`/api/dexter/placeholders/${encodeURIComponent(command)}`),
+    placeholdersPreviewByCommand: (command: string) =>
+      dexterPath(
+        `/api/dexter/placeholders/${encodeURIComponent(command)}/preview`,
+      ),
     displayMaps: dexterPath('/api/dexter/display-maps'),
     displayMapById: (id: string) =>
       dexterPath(`/api/dexter/display-maps/${encodeURIComponent(id)}`),

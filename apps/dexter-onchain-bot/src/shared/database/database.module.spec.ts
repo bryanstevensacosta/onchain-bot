@@ -10,6 +10,7 @@ import {
 import { DEXTER_PERSISTED_ENTITIES } from './entities';
 import { DisplayMapOrmEntity } from '../../templates/infrastructure/persistence/typeorm/display-map.orm-entity';
 import { MessageTemplateOrmEntity } from '../../templates/infrastructure/persistence/typeorm/message-template.orm-entity';
+import { PreviewSnapshotOrmEntity } from '../../templates/infrastructure/persistence/typeorm/preview-snapshot.orm-entity';
 
 describe('DatabaseModule wiring seam (todo 1 foundation)', () => {
   const OLD_ENV = process.env;
@@ -146,6 +147,10 @@ describe('DatabaseModule wiring seam (todo 1 foundation)', () => {
     it('registers todo-3 MessageTemplateOrmEntity (DisplayMap assertion intact)', () => {
       expect(DEXTER_PERSISTED_ENTITIES).toContain(MessageTemplateOrmEntity);
       expect(DEXTER_PERSISTED_ENTITIES).toContain(DisplayMapOrmEntity);
+    });
+
+    it('registers PreviewSnapshotOrmEntity', () => {
+      expect(DEXTER_PERSISTED_ENTITIES).toContain(PreviewSnapshotOrmEntity);
     });
   });
 

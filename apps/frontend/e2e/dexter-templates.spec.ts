@@ -66,6 +66,16 @@ function view(row: TemplateRow) {
 
 async function mockDexter(page: Page, opts: { down?: boolean } = {}) {
   const templates = seedTemplates();
+  const displayMaps = DISPLAY_MAPS.map((row) => ({ ...row }));
+  let lastSnapshot: {
+    address: string;
+    chain: string;
+    symbol: string;
+    name: string | null;
+    launchpadId: string | null;
+    timeframe: string | null;
+    updatedAt: string;
+  } | null = null;
   await page.route('**/dexter-api/**', async (route: Route) => {
     const url = new URL(route.request().url());
     const path = url.pathname.replace(/^\/dexter-api/, '');
@@ -257,6 +267,17 @@ async function mockDexter(page: Page, opts: { down?: boolean } = {}) {
           token: tokenBase,
         });
       }
+      if (hasAddress) {
+        lastSnapshot = {
+          address: body.address ?? '',
+          chain: 'solana',
+          symbol: body.address === JUP_MINT ? 'JUP' : body.address === CHALE_MINT ? 'CHALE' : 'BONK',
+          name: body.address === JUP_MINT ? 'Jupiter' : body.address === CHALE_MINT ? 'Chale' : 'Bonk',
+          launchpadId: body.address === JUP_MINT ? null : 'pump-fun',
+          timeframe: body.timeframe ?? null,
+          updatedAt: new Date().toISOString(),
+        };
+      }
       return json({
         text: `*BONK* | Bonk — ${command}\n\`${body.address ?? ''}\``,
         truncated: true,
@@ -271,15 +292,62 @@ async function mockDexter(page: Page, opts: { down?: boolean } = {}) {
       });
     }
 
+    // Placeholders preview (on-read from persisted lastSnapshot + displayMaps).
+    const phPreviewMatch = path.match(
+      /^\/api\/dexter\/placeholders\/([^/]+)\/preview$/,
+    );
+    if (phPreviewMatch && method === 'GET') {
+      const chainDisplay =
+        displayMaps.find(
+          (d) =>
+            d.placeholderKey === 'chain' &&
+            d.matchValue === (lastSnapshot?.chain ?? ''),
+        )?.display ?? '';
+      return json({
+        command: phPreviewMatch[1],
+        snapshot: lastSnapshot,
+        placeholders: [
+          {
+            key: 'symbol',
+            type: 'string',
+            nullable: false,
+            example: 'BONK',
+            previewValue: lastSnapshot ? lastSnapshot.symbol : null,
+            displayMapKeys: [],
+          },
+          {
+            key: 'chainDisplay',
+            type: 'derived',
+            nullable: true,
+            example: '🟣',
+            previewValue: lastSnapshot ? chainDisplay : null,
+            displayMapKeys: ['chain'],
+          },
+        ],
+      });
+    }
+
     // Placeholders catalog (read-only).
     const phMatch = path.match(/^\/api\/dexter\/placeholders\/([^/]+)$/);
     if (phMatch && method === 'GET') {
       return json({ command: phMatch[1], placeholders: PLACEHOLDERS });
     }
 
-    // Display-maps list.
+    // Display-maps list + PATCH.
     if (path === '/api/dexter/display-maps' && method === 'GET') {
-      return json(DISPLAY_MAPS);
+      return json(displayMaps);
+    }
+    const dmPatchMatch = path.match(/^\/api\/dexter\/display-maps\/([^/]+)$/);
+    if (dmPatchMatch && method === 'PATCH') {
+      const target = displayMaps.find((d) => d.id === dmPatchMatch[1]);
+      if (!target) return json({ message: 'not found' }, 404);
+      const body = JSON.parse(route.request().postData() ?? '{}') as {
+        matchValue?: string;
+        display?: string;
+      };
+      if (body.matchValue !== undefined) target.matchValue = body.matchValue;
+      if (body.display !== undefined) target.display = body.display;
+      return json(target);
     }
 
     return json({ message: 'not mocked' }, 404);
@@ -470,8 +538,9 @@ test.describe('dexter templates (Wave 1, Lane B)', () => {
     await page.goto('/dexter');
     await expect(page.getByTestId('dexter-live-section')).toBeVisible();
 
-    await page.getByTestId('dexter-live-save-name').fill('live-saved-v1');
     await page.getByTestId('dexter-live-save').click();
+    await page.getByTestId('dexter-live-save-name').fill('live-saved-v1');
+    await page.getByTestId('dexter-live-save-confirm').click();
     await expect(
       page.getByTestId('dexter-template-row-tpl-ca-9'),
     ).toContainText('live-saved-v1');
@@ -498,12 +567,42 @@ test.describe('dexter templates (Wave 1, Lane B)', () => {
     );
     await page.getByTestId('dexter-live-editor').fill('edited live body');
     await page.getByTestId('dexter-live-save').click();
+    await page.getByTestId('dexter-live-save-confirm').click();
     await expect(page.getByTestId('dexter-live-editing')).toContainText(
       'Editing compact-rick-v1',
     );
     await expect(page.getByTestId('dexter-live-editing')).not.toContainText(
       '(v',
     );
+  });
+
+  test('live editor picks cross-command template and inserts placeholder chip', async ({
+    page,
+  }) => {
+    await mockDexter(page);
+    await page.goto('/dexter');
+    await expect(page.getByTestId('dexter-live-section')).toBeVisible();
+    await expect(page.getByTestId('dexter-live-command')).toBeVisible();
+    await expect(page.getByTestId('dexter-live-command')).toHaveValue('ca');
+
+    await page
+      .getByTestId('dexter-live-template-picker')
+      .selectOption('tpl-c-1');
+    await expect(page.getByTestId('dexter-live-command')).not.toBeVisible();
+    await expect(page.getByTestId('dexter-live-linked-command')).toHaveText(
+      'c',
+    );
+    await expect(page.getByTestId('dexter-live-ph-palette')).toContainText(
+      'Placeholders (c)',
+    );
+    await page.getByTestId('dexter-live-ph-chip-symbol').click();
+    await expect(page.getByTestId('dexter-live-editor')).toHaveValue(
+      /\{\{symbol\}\}/,
+    );
+
+    await page.getByTestId('dexter-live-detach').click();
+    await expect(page.getByTestId('dexter-live-command')).toBeVisible();
+    await expect(page.getByTestId('dexter-live-command')).toHaveValue('c');
   });
 
   test('live editor detach returns to a free draft', async ({ page }) => {
@@ -517,5 +616,42 @@ test.describe('dexter templates (Wave 1, Lane B)', () => {
     await expect(page.getByTestId('dexter-live-editing')).toBeVisible();
     await page.getByTestId('dexter-live-detach').click();
     await expect(page.getByTestId('dexter-live-editing')).not.toBeVisible();
+  });
+
+  test('placeholders preview updates after Load data and Display Map edit', async ({
+    page,
+  }) => {
+    await mockDexter(page);
+    await page.goto('/dexter');
+    await expect(
+      page.getByTestId('dexter-placeholders-snapshot-banner'),
+    ).toContainText('No snapshot saved yet');
+
+    await page
+      .getByTestId('dexter-live-address')
+      .fill('So11111111111111111111111111111111111111112');
+    await page.getByTestId('dexter-live-load').click();
+
+    await expect(
+      page.getByTestId('dexter-placeholders-snapshot-banner'),
+    ).toContainText('$BONK');
+    await expect(
+      page.getByTestId('dexter-placeholder-row-chainDisplay'),
+    ).toContainText('SOL');
+    await expect(page.getByTestId('dexter-display-active-dm-1')).toContainText(
+      'in snapshot',
+    );
+
+    // Clicking the map chip filters the right panel to chain; editing updates preview live.
+    await page
+      .getByTestId('dexter-placeholder-map-chip-chainDisplay-chain')
+      .click();
+    await page.getByTestId('dexter-display-edit-dm-1').click();
+    await page.getByTestId('dexter-display-form-display').fill('🟣');
+    await page.getByTestId('dexter-display-form-submit').click();
+
+    await expect(
+      page.getByTestId('dexter-placeholder-row-chainDisplay'),
+    ).toContainText('🟣');
   });
 });

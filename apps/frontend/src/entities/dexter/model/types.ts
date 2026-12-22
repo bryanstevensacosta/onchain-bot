@@ -39,11 +39,33 @@ export interface PlaceholderInfo {
   readonly type: string;
   readonly nullable: boolean;
   readonly example: string;
+  readonly description?: string;
 }
 
 export interface PlaceholdersView {
   readonly command: string;
   readonly placeholders: ReadonlyArray<PlaceholderInfo>;
+}
+
+export interface PlaceholderPreviewInfo extends PlaceholderInfo {
+  readonly previewValue: string | null;
+  readonly displayMapKeys: ReadonlyArray<string>;
+}
+
+export interface PreviewSnapshotSummary {
+  readonly address: string;
+  readonly chain: string;
+  readonly symbol: string;
+  readonly name: string | null;
+  readonly launchpadId: string | null;
+  readonly timeframe: string | null;
+  readonly updatedAt: string;
+}
+
+export interface PlaceholdersPreviewView {
+  readonly command: string;
+  readonly snapshot: PreviewSnapshotSummary | null;
+  readonly placeholders: ReadonlyArray<PlaceholderPreviewInfo>;
 }
 
 /**

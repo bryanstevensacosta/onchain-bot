@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Persisted latest preview snapshot + `GET /api/dexter/placeholders/:command/preview` (2026-12-21):**
+  Added singleton table `dexter_preview_snapshots` (`id = 'latest'`, `token JSONB`,
+  migration `1791700000000-CreateDexterPreviewSnapshots.ts`), `PreviewSnapshotRepository`
+  (`InMemory` + `TypeORM`), and best-effort persistence inside `PreviewTemplateUseCase`
+  on successful `address`-resolved previews (never on `{ draft, token }` keystrokes or
+  unresolved outcomes). Added `TemplateRendererService.resolvePlaceholderValue(key, values, command)`
+  (intact values without `cleanupDanglingSeparators`) and
+  `GET /api/dexter/placeholders/:command/preview` in `PlaceholdersController`
+  with explicit `@Optional() @Inject(...)` DI and exact `PLACEHOLDER_DISPLAY_MAP_KEYS`
+  dependency mapping. Suite 89/1088 green; `tsc --noEmit` clean.
+
 - **`staleBadge` — a replayed card can no longer look live (2026-11-03,
   rick-compact-card §10.20.7 T4):** `stale`/`staleAsOf`/`staleAgeMs` were
   already on `ResolvedToken` (todo 19b1) but nothing rendered them. New

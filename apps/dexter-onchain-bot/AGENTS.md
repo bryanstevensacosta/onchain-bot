@@ -89,18 +89,18 @@ src/
 │           ├── trade-button-registry.ts # 8 buttons (affiliate tags rebranded dexter-*)
 │           └── inline-keyboard.builder.ts # scan + trade-button keyboards
 ├── templates/                  # message templates + display maps (MarkdownV2, {{double-brace}})
-│   ├── domain/                 # MessageTemplate + DisplayMap entities/validators + repo ports (closed v1 command enum)
-│   ├── application/            # DisplayResolverService (DISPLAY_RESOLVER) + PreviewTemplateUseCase
+│   ├── domain/                 # MessageTemplate + DisplayMap + PreviewSnapshot entities/validators + repo ports (closed v1 command enum)
+│   ├── application/            # DisplayResolverService (DISPLAY_RESOLVER) + PreviewTemplateUseCase (best-effort latest snapshot persist on resolved address)
 │   ├── infrastructure/
-│   │   ├── persistence/        # TypeORM + in-memory repos (MESSAGE_TEMPLATE_REPOSITORY symbol, DisplayMapRepository token)
+│   │   ├── persistence/        # TypeORM + in-memory repos (MESSAGE_TEMPLATE_REPOSITORY symbol, DisplayMapRepository + PreviewSnapshotRepository tokens)
 │   │   └── seed/              # message-template-seed.service.ts (7 templates/6 commands)
 │   │                          # display-map-seed.{service,cli}.ts + data/display-maps.seed.json
 │   │                          # (manual CLI, default dry-run, NOT a bootstrap hook)
 │   └── api/http/               # message-templates + template-preview + display-maps controllers (management via HTTP API only)
 ├── placeholders/               # renderer + registry ({{key}} only, {% rejected)
 │   ├── domain/placeholder-registry.ts # 22 base + 39 derived keys + per-command whitelist
-│   ├── application/template-renderer.service.ts # TemplateRendererService (DISPLAY_RESOLVER-backed)
-│   └── api/http/placeholders.controller.ts # placeholder catalog reference
+│   ├── application/template-renderer.service.ts # TemplateRendererService (DISPLAY_RESOLVER-backed; resolvePlaceholderValue for intact single-key preview)
+│   └── api/http/placeholders.controller.ts # placeholder catalog reference + GET /api/dexter/placeholders/:command/preview (on-read snapshot eval + PLACEHOLDER_DISPLAY_MAP_KEYS)
 └── settings/                   # chat config + bot config
     ├── domain/chat-settings.ts # settings model + repo ports + defaults (TypeORM NOT moved)
     ├── application/chat-settings.service.ts # getOrCreate/update/toggle (in-memory wired)

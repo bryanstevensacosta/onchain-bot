@@ -25,6 +25,7 @@ import {
   fetchDexterTemplates,
   fetchDisplayMaps,
   fetchPlaceholders,
+  fetchPlaceholdersPreview,
   previewDexterTemplate,
   updateDexterTemplate,
   updateDisplayMap,
@@ -137,6 +138,18 @@ describe('dexter-queries URL pinning', () => {
     );
   });
 
+  it('fetchPlaceholdersPreview hits the per-command preview route', async () => {
+    mockedHttpGet.mockResolvedValue({
+      command: 'bare',
+      snapshot: null,
+      placeholders: [],
+    });
+    await fetchPlaceholdersPreview('bare');
+    expect(mockedHttpGet).toHaveBeenCalledWith(
+      '/dexter-api/api/dexter/placeholders/bare/preview',
+    );
+  });
+
   it('fetchDisplayMaps hits the list without query when unfiltered', async () => {
     mockedHttpGet.mockResolvedValue([]);
     await fetchDisplayMaps();
@@ -196,6 +209,15 @@ describe('dexterKeys', () => {
       'dexter',
       'placeholders',
       'x',
+    ]);
+    expect(dexterKeys.placeholdersPreviewAll).toEqual([
+      'dexter',
+      'placeholders-preview',
+    ]);
+    expect(dexterKeys.placeholdersPreview('bare')).toEqual([
+      'dexter',
+      'placeholders-preview',
+      'bare',
     ]);
   });
 });

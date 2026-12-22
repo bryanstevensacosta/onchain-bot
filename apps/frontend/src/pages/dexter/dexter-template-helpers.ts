@@ -137,3 +137,85 @@ export function englishMutationError(err: unknown): string {
   if (status === 400) return `Request rejected: ${error}`;
   return error;
 }
+
+const PLACEHOLDER_KEY_PATTERN = /\{\{(\w+)\}\}/g;
+
+/**
+ * Extract unique `{{key}}` placeholder names from a template body in
+ * first-seen order.
+ */
+export function extractBodyPlaceholders(body: string): ReadonlyArray<string> {
+  const seen = new Set<string>();
+  PLACEHOLDER_KEY_PATTERN.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = PLACEHOLDER_KEY_PATTERN.exec(body)) !== null) {
+    seen.add(match[1]);
+  }
+  return Array.from(seen);
+}
+
+/**
+ * Insert `insertion` into `current` at `[selectionStart, selectionEnd]`.
+ * Clamps out-of-range/negative indices, normalizes reversed ranges, and
+ * appends at `current.length` when selection bounds are absent.
+ */
+export function insertTextAtSelection(
+  current: string,
+  insertion: string,
+  selectionStart?: number | null,
+  selectionEnd?: number | null,
+): { readonly nextText: string; readonly nextCursor: number } {
+  const len = current.length;
+  const clamp = (value: number) => Math.max(0, Math.min(len, value));
+  const rawStart =
+    typeof selectionStart === 'number' && Number.isFinite(selectionStart)
+      ? clamp(selectionStart)
+      : len;
+  const rawEnd =
+    typeof selectionEnd === 'number' && Number.isFinite(selectionEnd)
+      ? clamp(selectionEnd)
+      : rawStart;
+  const start = Math.min(rawStart, rawEnd);
+  const end = Math.max(rawStart, rawEnd);
+  const nextText = current.slice(0, start) + insertion + current.slice(end);
+  return {
+    nextText,
+    nextCursor: start + insertion.length,
+  };
+}
+
+/**
+ * Group templates by `command` following `DEXTER_COMMANDS` order,
+ * omitting empty commands and appending any unexpected command keys.
+ */
+export function groupTemplatesByCommand<
+  T extends { readonly command: string; readonly name: string },
+>(
+  templates: ReadonlyArray<T>,
+): ReadonlyArray<{
+  readonly command: string;
+  readonly items: ReadonlyArray<T>;
+}> {
+  const buckets = new Map<string, T[]>();
+  for (const template of templates) {
+    const existing = buckets.get(template.command);
+    if (existing) {
+      existing.push(template);
+    } else {
+      buckets.set(template.command, [template]);
+    }
+  }
+  const orderedCommands: string[] = [];
+  for (const command of DEXTER_COMMANDS) {
+    if (buckets.has(command)) orderedCommands.push(command);
+  }
+  for (const command of buckets.keys()) {
+    if (!(DEXTER_COMMANDS as ReadonlyArray<string>).includes(command)) {
+      orderedCommands.push(command);
+    }
+  }
+  return orderedCommands.map((command) => ({
+    command,
+    items: buckets.get(command) ?? [],
+  }));
+}

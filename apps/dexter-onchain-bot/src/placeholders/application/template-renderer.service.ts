@@ -394,6 +394,26 @@ export class TemplateRendererService {
   }
 
   /**
+   * Resolve a single placeholder key to its raw MarkdownV2 value WITHOUT
+   * running line-scoped newline trimming or `cleanupDanglingSeparators`.
+   * Used by `GET /api/dexter/placeholders/:command/preview` so suffix keys
+   * like `venueSuffix` (`' @ Pump'`) and row keys like `holderTopRow`
+   * (`'\n\n...'`) surface their exact emitted bytes.
+   */
+  public resolvePlaceholderValue(
+    key: string,
+    values: TemplateValues,
+    command: TemplateCommand = 'ca',
+  ): string {
+    const valid: string[] =
+      PLACEHOLDERS_BY_COMMAND[command] ?? placeholdersFor(command);
+    if (!valid.includes(key)) {
+      throw new UnknownPlaceholder(key, [...valid]);
+    }
+    return this.resolveValue(key, values);
+  }
+
+  /**
    * Line-scoped substitution (owner decision 2026-10-30): a body may put a
    * row key on ITS OWN line or append it to the previous one, and both
    * render identically — the template author owns the layout, the key owns

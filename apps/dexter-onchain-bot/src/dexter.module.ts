@@ -40,10 +40,13 @@ import { MessageTemplatesController } from './templates/api/http/message-templat
 import { DisplayResolverService } from './templates/application/display-resolver.service';
 import { DisplayMapRepository } from './templates/domain/ports/display-map.repository';
 import { LaunchpadOverrideRepository } from './templates/domain/ports/launchpad-override.repository';
+import { PreviewSnapshotRepository } from './templates/domain/ports/preview-snapshot.repository';
 import { InMemoryDisplayMapRepository } from './templates/infrastructure/persistence/in-memory/in-memory-display-map.repository';
 import { InMemoryLaunchpadOverrideRepository } from './templates/infrastructure/persistence/in-memory/in-memory-launchpad-override.repository';
+import { InMemoryPreviewSnapshotRepository } from './templates/infrastructure/persistence/in-memory/in-memory-preview-snapshot.repository';
 import { TypeOrmDisplayMapRepository } from './templates/infrastructure/persistence/typeorm/repositories/typeorm-display-map.repository';
 import { TypeOrmLaunchpadOverrideRepository } from './templates/infrastructure/persistence/typeorm/repositories/typeorm-launchpad-override.repository';
+import { TypeOrmPreviewSnapshotRepository } from './templates/infrastructure/persistence/typeorm/repositories/typeorm-preview-snapshot.repository';
 import { InMemoryMessageTemplateRepository } from './templates/infrastructure/persistence/in-memory/in-memory-message-template.repository';
 import { TypeOrmMessageTemplateRepository } from './templates/infrastructure/persistence/typeorm/repositories/typeorm-message-template.repository';
 import { MessageTemplateSeedService } from './templates/infrastructure/seed/message-template-seed.service';
@@ -124,6 +127,19 @@ function resolveLaunchpadOverrideRepository(
     return requireDataSourceOrThrow();
   }
   return new TypeOrmLaunchpadOverrideRepository(dataSource);
+}
+
+function resolvePreviewSnapshotRepository(
+  memory: InMemoryPreviewSnapshotRepository,
+  dataSource?: DataSource,
+): PreviewSnapshotRepository {
+  if (!isDatabaseEnabled()) {
+    return memory;
+  }
+  if (!dataSource) {
+    return requireDataSourceOrThrow();
+  }
+  return new TypeOrmPreviewSnapshotRepository(dataSource);
 }
 
 /**
@@ -378,6 +394,19 @@ function resolveLaunchpadOverrideRepository(
         { token: DataSource, optional: true },
       ],
     },
+    InMemoryPreviewSnapshotRepository,
+    {
+      provide: PreviewSnapshotRepository,
+      useFactory: (
+        memory: InMemoryPreviewSnapshotRepository,
+        dataSource?: DataSource,
+      ): PreviewSnapshotRepository =>
+        resolvePreviewSnapshotRepository(memory, dataSource),
+      inject: [
+        InMemoryPreviewSnapshotRepository,
+        { token: DataSource, optional: true },
+      ],
+    },
     // todo 9 seed (idempotent catalog seed on bootstrap + trailing
     // DisplayResolverService.refresh() in the SAME hook — explicit
     // seed-then-refresh, no second hook to race. DisplayMap rows stay
@@ -394,13 +423,21 @@ function resolveLaunchpadOverrideRepository(
         templates: MessageTemplateRepository,
         renderer: TemplateRendererService,
         displays: DisplayResolverService,
+        previewSnapshots: PreviewSnapshotRepository,
       ): PreviewTemplateUseCase =>
-        new PreviewTemplateUseCase(pipeline, templates, renderer, displays),
+        new PreviewTemplateUseCase(
+          pipeline,
+          templates,
+          renderer,
+          displays,
+          previewSnapshots,
+        ),
       inject: [
         SCAN_PIPELINE,
         MESSAGE_TEMPLATE_REPOSITORY,
         TemplateRendererService,
         DisplayResolverService,
+        PreviewSnapshotRepository,
       ],
     },
   ],

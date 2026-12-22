@@ -13,8 +13,7 @@ import { useRecentScans } from './use-recent-scans';
 import { TemplatesSection } from './templates-section';
 import { PreviewSection } from './preview-section';
 import { LiveEditorSection } from './live-editor-section';
-import { PlaceholdersSection } from './placeholders-section';
-import { DisplayMapsSection } from './display-maps-section';
+import { PlaceholdersPreviewSection } from './placeholders-preview-section';
 
 export { parseDexterInput };
 export type { ParsedScan };
@@ -231,8 +230,7 @@ export function DexterPage() {
       <TemplatesSection onPreview={(id) => setPreviewSeed(id)} />
       <PreviewSection seedTemplateId={previewSeed} />
       <LiveEditorSection />
-      <PlaceholdersSection />
-      <DisplayMapsSection />
+      <PlaceholdersPreviewSection />
     </div>
   );
 }

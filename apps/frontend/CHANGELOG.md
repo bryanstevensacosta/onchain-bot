@@ -4,6 +4,42 @@ Manual changelog (see root `RELEASE-FLOW.md`). Version history starts from v1.0.
 
 ## [Unreleased]
 
+### Changed
+
+- **Dexter Placeholders Preview & Display Maps fusion (Master-Detail):**
+  Replaced the separate `PlaceholdersSection` and `DisplayMapsSection` cards on
+  `/dexter` with the unified `PlaceholdersPreviewSection`
+  (`pages/dexter/placeholders-preview-section.tsx`) + `DisplayMapsPanel`
+  (`pages/dexter/display-maps-panel.tsx`). Adds `usePlaceholdersPreview(command)`
+  over `GET /api/dexter/placeholders/:command/preview` with automatic
+  invalidation on resolved address-based `usePreviewTemplate` mutations and
+  `DisplayMap` CRUD writes. Shows real output from the persisted DB snapshot in
+  Telegram (`parseMarkdownV2`) or Raw MarkdownV2 mode, explicit empty markers
+  for silent placeholders, `[All | Non-empty | Mapped]` pills, clickable map
+  chips cross-filtering Display Maps, emerald `in snapshot` highlights, grouped
+  `<select>` in `DisplayMapFormModal`, and client-side Display Map filtering
+  (fixing 400 errors on match-value searches). Spec:
+  `docs/superpowers/specs/2026-12-21-dexter-placeholders-preview-design.md`.
+
+- **Dexter Live Editor UX reorganization (Option 1):**
+  `LiveEditorSection` (`pages/dexter/live-editor-section.tsx`) now uses a
+  2-column desktop layout (`lg:grid-cols-2`) with: (1) a global `<optgroup>`
+  template picker (`useDexterTemplates()` without command filter) so templates
+  from all commands (e.g. `bare` / `RickBurpBot`) stay visible without a prior
+  command change, plus dirty-draft confirmation and a `Command` selector shown
+  only in `Free draft` (hidden while linked, with read-only command badge); (2) an interactive `LivePlaceholderPalette`
+  (`pages/dexter/live-placeholder-palette.tsx`, `dexter-live-ph-*` testids)
+  with search filter, cursor-position insertion, used-key highlighting,
+  native tooltips (`PlaceholderInfo.description?` + example), and inline
+  unknown-placeholder warnings; (3) `LiveSaveModal`
+  (`pages/dexter/live-save-modal.tsx`, opened via `Save…`) replacing the
+  inline `Name` field with Overwrite (active-template warning) and Save as new
+  (local duplicate hint, command picker, optional activate-after-save with safe
+  retry) reusing the shared CRUD hooks. Pure helpers added to
+  `dexter-template-helpers.ts` (`extractBodyPlaceholders`,
+  `insertTextAtSelection`, `groupTemplatesByCommand`). Spec:
+  `docs/superpowers/specs/2026-12-21-dexter-live-editor-ux-design.md`.
+
 ### Added
 
 - **Formatters money unificados a las reglas dexter (dexter plan todo 70):**

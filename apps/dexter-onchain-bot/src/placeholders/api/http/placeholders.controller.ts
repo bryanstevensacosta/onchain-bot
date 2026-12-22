@@ -1,9 +1,21 @@
-import { Controller, Get, NotFoundException, Param } from '@nestjs/common';
+import {
+  Controller,
+  Get,
+  Inject,
+  NotFoundException,
+  Optional,
+  Param,
+} from '@nestjs/common';
 import {
   TEMPLATE_COMMANDS,
   placeholdersFor,
 } from '@/placeholders/domain/placeholder-registry';
 import type { TemplateCommand } from '@/placeholders/domain/placeholder-registry';
+import {
+  TemplateRendererService,
+  type TemplateValues,
+} from '@/placeholders/application/template-renderer.service';
+import { PreviewSnapshotRepository } from '@/templates/domain/ports/preview-snapshot.repository';
 
 export interface PlaceholderDescriptor {
   readonly key: string;
@@ -12,6 +24,49 @@ export interface PlaceholderDescriptor {
   readonly example: string;
   readonly description?: string;
 }
+
+export interface PlaceholderPreviewEntry extends PlaceholderDescriptor {
+  readonly previewValue: string | null;
+  readonly displayMapKeys: readonly string[];
+}
+
+export interface PreviewSnapshotSummary {
+  readonly address: string;
+  readonly chain: string;
+  readonly symbol: string;
+  readonly name: string | null;
+  readonly launchpadId: string | null;
+  readonly timeframe: string | null;
+  readonly updatedAt: string;
+}
+
+export interface PlaceholdersPreviewView {
+  readonly command: TemplateCommand;
+  readonly snapshot: PreviewSnapshotSummary | null;
+  readonly placeholders: readonly PlaceholderPreviewEntry[];
+}
+
+/**
+ * Exact dependency map between active `DisplayResolver` dimensions
+ * (`chain`, `launchpad`, `launchpadName`) and the 12 template placeholders
+ * whose output depends on them.
+ */
+export const PLACEHOLDER_DISPLAY_MAP_KEYS: Readonly<
+  Record<string, readonly string[]>
+> = {
+  chainDisplay: ['chain'],
+  headerIcon: ['launchpad', 'launchpadName', 'chain'],
+  launchpadIcon: ['launchpad'],
+  launchpadIconLink: ['launchpad', 'launchpadName'],
+  launchpadText: ['launchpadName'],
+  launchpadTextLink: ['launchpadName'],
+  curveRow: ['launchpadName'],
+  venue: ['launchpadName'],
+  venueTech: ['launchpadName'],
+  venueLine: ['launchpadName'],
+  venueSuffix: ['launchpadName'],
+  venueSuffixShort: ['launchpadName'],
+};
 
 /**
  * Static catalog metadata per placeholder key. Pure documentation —
@@ -304,6 +359,81 @@ export interface PlaceholdersView {
  */
 @Controller('api/dexter/placeholders')
 export class PlaceholdersController {
+  public constructor(
+    @Optional()
+    @Inject(TemplateRendererService)
+    private readonly renderer?: TemplateRendererService,
+    @Optional()
+    @Inject(PreviewSnapshotRepository)
+    private readonly previewSnapshots?: PreviewSnapshotRepository,
+  ) {}
+
+  @Get(':command/preview')
+  public async preview(
+    @Param('command') command: string,
+  ): Promise<PlaceholdersPreviewView> {
+    if (!(TEMPLATE_COMMANDS as readonly string[]).includes(command)) {
+      throw new NotFoundException({
+        error: `Unknown template command: ${command}`,
+        valid: [...TEMPLATE_COMMANDS],
+      });
+    }
+    const typed = command as TemplateCommand;
+    const record = (await this.previewSnapshots?.findLatest()) ?? null;
+    const snapshot: PreviewSnapshotSummary | null =
+      record !== null
+        ? {
+            address: record.address,
+            chain: record.chain,
+            symbol: record.symbol,
+            name: typeof record.token.name === 'string' ? record.token.name : null,
+            launchpadId:
+              typeof record.token.launchpad?.id === 'string'
+                ? record.token.launchpad.id
+                : null,
+            timeframe: record.timeframe,
+            updatedAt: record.updatedAt.toISOString(),
+          }
+        : null;
+    const values: TemplateValues | null =
+      record !== null
+        ? {
+            ...record.token,
+            ...(record.timeframe !== null ? { timeframe: record.timeframe } : {}),
+          }
+        : null;
+
+    return {
+      command: typed,
+      snapshot,
+      placeholders: placeholdersFor(typed).map((key) => {
+        const meta = PLACEHOLDER_META[key] ?? {
+          type: 'string',
+          nullable: true,
+          example: '',
+        };
+        let previewValue: string | null = null;
+        if (values !== null && this.renderer) {
+          try {
+            previewValue = this.renderer.resolvePlaceholderValue(
+              key,
+              values,
+              typed,
+            );
+          } catch {
+            previewValue = '';
+          }
+        }
+        return {
+          key,
+          ...meta,
+          previewValue,
+          displayMapKeys: PLACEHOLDER_DISPLAY_MAP_KEYS[key] ?? [],
+        };
+      }),
+    };
+  }
+
   @Get(':command')
   public list(@Param('command') command: string): PlaceholdersView {
     if (!(TEMPLATE_COMMANDS as readonly string[]).includes(command)) {
