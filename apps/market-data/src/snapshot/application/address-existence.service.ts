@@ -88,12 +88,16 @@ export class AddressExistenceService {
     kind: string,
   ): Promise<ExistenceProbeResult> {
     const startedAt = Date.now();
+    const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | null = null;
     try {
       const raced = await Promise.race([
-        this.probeInner(chain, address, kind),
+        this.probeInner(chain, address, kind, controller.signal),
         new Promise<null>((resolve) => {
-          timer = setTimeout(() => resolve(null), this.deadlineMs);
+          timer = setTimeout(() => {
+            controller.abort();
+            resolve(null);
+          }, this.deadlineMs);
           if (timer !== null && typeof timer.unref === 'function') {
             timer.unref();
           }
@@ -124,6 +128,7 @@ export class AddressExistenceService {
     chain: string,
     address: string,
     kind: string,
+    signal: AbortSignal,
   ): Promise<{ readonly verdict: ExistenceVerdict; readonly reason: string }> {
     let known: Awaited<ReturnType<ChainCatalogPort['findById']>> = null;
     try {
@@ -135,7 +140,7 @@ export class AddressExistenceService {
       return { verdict: 'unresolved', reason: 'unknown chain — fail-open' };
     }
     if (known.family === 'EVM') {
-      return this.probeEvm(chain, address, kind);
+      return this.probeEvm(chain, address, kind, signal);
     }
     if (known.family === 'SOLANA') {
       return this.probeSolana(address, kind);
@@ -147,6 +152,7 @@ export class AddressExistenceService {
     chain: string,
     address: string,
     kind: string,
+    signal: AbortSignal,
   ): Promise<{ readonly verdict: ExistenceVerdict; readonly reason: string }> {
     if (!EVM_ADDRESS_PATTERN.test(address)) {
       return {
@@ -158,7 +164,7 @@ export class AddressExistenceService {
     if (alchemy === null || alchemy === undefined) {
       return { verdict: 'unresolved', reason: 'EVM RPC unavailable — fail-open' };
     }
-    const code = await alchemy.getCode(chain, address);
+    const code = await alchemy.getCode(chain, address, { signal });
     if (typeof code !== 'string') {
       return {
         verdict: 'unresolved',
@@ -176,7 +182,7 @@ export class AddressExistenceService {
         reason: 'no contract bytecode (eth_getCode returned empty)',
       };
     }
-    const nonce = await alchemy.getTransactionCount(chain, address);
+    const nonce = await alchemy.getTransactionCount(chain, address, { signal });
     if (typeof nonce !== 'string' || !/^0x[0-9a-fA-F]+$/.test(nonce.trim())) {
       return {
         verdict: 'unresolved',

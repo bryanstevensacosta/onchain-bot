@@ -201,8 +201,16 @@ export function publicEvmRpcUrls(chain: string): ReadonlyArray<string> {
  * `ethCall` returns raw hex return-data (reverts ⇒ `null`).
  */
 export interface ChainRpc {
-  getCode(chain: string, address: string): Promise<string | null>;
-  getTransactionCount(chain: string, address: string): Promise<string | null>;
+  getCode(
+    chain: string,
+    address: string,
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<string | null>;
+  getTransactionCount(
+    chain: string,
+    address: string,
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<string | null>;
   ethCall(
     chain: string,
     to: string,

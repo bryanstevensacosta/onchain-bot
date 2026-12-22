@@ -41,20 +41,40 @@ function throwingCatalog(): ChainCatalogPort {
 function alchemyOf(options: {
   code?: unknown;
   nonce?: unknown;
-  codeImpl?: () => Promise<unknown>;
-  nonceImpl?: () => Promise<unknown>;
+  codeImpl?: (
+    chain: string,
+    address: string,
+    opts?: { readonly signal?: AbortSignal },
+  ) => Promise<unknown>;
+  nonceImpl?: (
+    chain: string,
+    address: string,
+    opts?: { readonly signal?: AbortSignal },
+  ) => Promise<unknown>;
   codeCalls?: string[];
   nonceCalls?: string[];
 }): never {
   return {
-    getCode: async (chain: string, address: string) => {
+    getCode: async (
+      chain: string,
+      address: string,
+      opts?: { readonly signal?: AbortSignal },
+    ) => {
       options.codeCalls?.push(`${chain}:${address}`);
-      if (options.codeImpl !== undefined) return options.codeImpl();
+      if (options.codeImpl !== undefined) {
+        return options.codeImpl(chain, address, opts);
+      }
       return options.code === undefined ? '0x' : options.code;
     },
-    getTransactionCount: async (chain: string, address: string) => {
+    getTransactionCount: async (
+      chain: string,
+      address: string,
+      opts?: { readonly signal?: AbortSignal },
+    ) => {
       options.nonceCalls?.push(`${chain}:${address}`);
-      if (options.nonceImpl !== undefined) return options.nonceImpl();
+      if (options.nonceImpl !== undefined) {
+        return options.nonceImpl(chain, address, opts);
+      }
       return options.nonce === undefined ? '0x0' : options.nonce;
     },
   } as never;
@@ -255,13 +275,19 @@ describe('AddressExistenceService (dexter plan todo 21b)', () => {
       expect(result.reason).toContain('catalog unavailable');
     });
 
-    it('deadline expiry -> unresolved (fail-open), bounded in time', async () => {
+    it('deadline expiry -> unresolved (fail-open), bounded in time, aborts in-flight RPC signal', async () => {
       const previous = process.env['SNAPSHOT_EXISTENCE_DEADLINE_MS'];
       process.env['SNAPSHOT_EXISTENCE_DEADLINE_MS'] = '25';
+      let capturedSignal: AbortSignal | undefined;
       try {
         const service = new AddressExistenceService(
           catalogOf('EVM'),
-          alchemyOf({ codeImpl: () => new Promise(() => {}) }),
+          alchemyOf({
+            codeImpl: (_chain, _address, options) => {
+              capturedSignal = options?.signal;
+              return new Promise(() => {});
+            },
+          }),
           null,
         );
         const started = Date.now();
@@ -269,6 +295,7 @@ describe('AddressExistenceService (dexter plan todo 21b)', () => {
         const elapsed = Date.now() - started;
         expect(result.verdict).toBe('unresolved');
         expect(result.reason).toContain('deadline');
+        expect(capturedSignal?.aborted).toBe(true);
         expect(elapsed).toBeGreaterThanOrEqual(15);
         expect(elapsed).toBeLessThan(500);
       } finally {

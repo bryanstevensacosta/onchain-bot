@@ -43,7 +43,10 @@ import {
 } from 'launchpad/application/launchpad-detector.service';
 import type { LaunchpadInfo } from 'launchpad/domain/launchpad-info';
 import { DexScreenerService } from 'provider/infrastructure/dexscreener';
-import { GeckoTerminalService } from 'provider/infrastructure/geckoterminal';
+import {
+  GeckoTerminalService,
+  type GeckoTerminalPoolResource,
+} from 'provider/infrastructure/geckoterminal';
 import { BirdeyeService } from 'provider/infrastructure/birdeye';
 import { BIRDEYE_SUPPORTED_CHAINS } from 'provider/infrastructure/birdeye/birdeye.service';
 import {
@@ -118,6 +121,8 @@ import {
 } from '../domain/snapshot-ttl-policy';
 import {
   agingEscalationNote,
+  hasSnapshotIdentity,
+  isIdentitylessTokenShell,
   resolveFanoutDeadlineMs,
   SNAPSHOT_SWR_MIN_AGE_MS,
   swrNowNote,
@@ -786,6 +791,19 @@ export class AddressSnapshotService {
      * so only that leg earns the `dexscreener:side` note.
      */
     readonly source: 'dexscreener' | 'geckoterminal' | null;
+    /**
+     * Internal per-snapshot dedupe marker (never exposed on the wire):
+     * `'ok'` carries the exact `getTokenPools` answer so derivation
+     * skips a duplicate HTTP call; `'failed'` / `null` let derivation
+     * retry (preserving 429/timeout recovery).
+     */
+    readonly geckoPoolsAttempted:
+      | {
+          readonly status: 'ok';
+          readonly pools: ReadonlyArray<GeckoTerminalPoolResource> | null;
+        }
+      | { readonly status: 'failed' }
+      | null;
   }> {
     if (this.dexscreener !== null && this.dexscreener !== undefined) {
       try {
@@ -807,6 +825,7 @@ export class AddressSnapshotService {
               address,
             ),
             source: 'dexscreener',
+            geckoPoolsAttempted: null,
           };
         }
       } catch {
@@ -824,6 +843,7 @@ export class AddressSnapshotService {
         pairAddress: null,
         pairSide: null,
         source: null,
+        geckoPoolsAttempted: null,
       };
     }
     try {
@@ -837,6 +857,7 @@ export class AddressSnapshotService {
           pairAddress: null,
           pairSide: null,
           source: null,
+          geckoPoolsAttempted: { status: 'ok', pools },
         };
       }
       // Gecko pool creation time (`rick-compact-card` D1): the pick
@@ -848,6 +869,7 @@ export class AddressSnapshotService {
         pairAddress: nonEmptyTrimmed(pick.poolAddress),
         pairSide: pick.side ?? null,
         source: 'geckoterminal',
+        geckoPoolsAttempted: { status: 'ok', pools },
       };
     } catch {
       return {
@@ -856,6 +878,7 @@ export class AddressSnapshotService {
         pairAddress: null,
         pairSide: null,
         source: null,
+        geckoPoolsAttempted: { status: 'failed' },
       };
     }
   }
@@ -901,6 +924,16 @@ export class AddressSnapshotService {
       readonly maxSupply: number | null;
     },
     identity: { readonly key: string; readonly kind: string },
+    options?: {
+      readonly geckoPoolsAttempted?:
+        | {
+            readonly status: 'ok';
+            readonly pools: ReadonlyArray<GeckoTerminalPoolResource> | null;
+          }
+        | { readonly status: 'failed' }
+        | null;
+      readonly geckoFetcherMissed?: boolean;
+    },
   ): Promise<{
     readonly change: number | null;
     readonly seeded: number;
@@ -918,7 +951,12 @@ export class AddressSnapshotService {
       return { change: null, seeded: 0, source: null, market: null };
     }
     const nowMs = Date.now();
-    const acquired = await this.acquireDerivationCandles(chain, address, nowMs);
+    const acquired = await this.acquireDerivationCandles(
+      chain,
+      address,
+      nowMs,
+      options,
+    );
     if (acquired === null) {
       return { change: null, seeded: 0, source: null, market: null };
     }
@@ -1001,6 +1039,16 @@ export class AddressSnapshotService {
     chain: string,
     address: string,
     nowMs: number,
+    options?: {
+      readonly geckoPoolsAttempted?:
+        | {
+            readonly status: 'ok';
+            readonly pools: ReadonlyArray<GeckoTerminalPoolResource> | null;
+          }
+        | { readonly status: 'failed' }
+        | null;
+      readonly geckoFetcherMissed?: boolean;
+    },
   ): Promise<{
     readonly candles: ReadonlyArray<OhlcvCandle> | null;
     readonly source: string;
@@ -1024,9 +1072,13 @@ export class AddressSnapshotService {
     ) {
       try {
         const slug = GECKO_NETWORK_SLUGS[chain] ?? chain;
-        const pools = await this.geckoterminal.getTokenPools(slug, address);
+        const attempted = options?.geckoPoolsAttempted ?? null;
+        const pools =
+          attempted?.status === 'ok'
+            ? attempted.pools
+            : await this.geckoterminal.getTokenPools(slug, address);
         let pick = selectPoolQuote(pools, address);
-        if (pick === null) {
+        if (pick === null && options?.geckoFetcherMissed !== true) {
           const searchPools = this.geckoterminal.searchPools?.bind(
             this.geckoterminal,
           );
@@ -1960,6 +2012,9 @@ export class AddressSnapshotService {
       return null;
     }
     if (row === null) return null;
+    if (args.kind === 'token' && !hasSnapshotIdentity(row.quote)) {
+      return null;
+    }
     const ageMs = Date.now() - Date.parse(row.createdAt);
     if (!Number.isFinite(ageMs) || ageMs < SNAPSHOT_SWR_MIN_AGE_MS) {
       return null;
@@ -2450,6 +2505,13 @@ export class AddressSnapshotService {
     // Which leg named the pair (§10.20.13 note): only the DexScreener
     // leg withholds market fields on a quote-side pick.
     let venueSource: 'dexscreener' | 'geckoterminal' | null = null;
+    let geckoPoolsAttempted:
+      | {
+          readonly status: 'ok';
+          readonly pools: ReadonlyArray<GeckoTerminalPoolResource> | null;
+        }
+      | { readonly status: 'failed' }
+      | null = null;
     let devWallets: AddressSnapshot['devWallets'] = null;
     let devPctSupply: number | null = null;
     const devErrors: Record<string, string> = {};
@@ -2474,12 +2536,20 @@ export class AddressSnapshotService {
           readonly pairAddress: string | null;
           readonly pairSide: 'base' | 'quote' | null;
           readonly source: 'dexscreener' | 'geckoterminal' | null;
+          readonly geckoPoolsAttempted:
+            | {
+                readonly status: 'ok';
+                readonly pools: ReadonlyArray<GeckoTerminalPoolResource> | null;
+              }
+            | { readonly status: 'failed' }
+            | null;
         } | null;
         venue = resolved?.venue ?? null;
         pairCreatedAtMs = resolved?.pairCreatedAtMs ?? null;
         pairAddress = resolved?.pairAddress ?? null;
         pairSide = resolved?.pairSide ?? null;
         venueSource = resolved?.source ?? null;
+        geckoPoolsAttempted = resolved?.geckoPoolsAttempted ?? null;
       } else if (slot === 'honeypot') {
         // `null` here is either a runExtra timeout (note already set
         // to the tail-budget text) or an inner catch — the transient
@@ -2581,6 +2651,10 @@ export class AddressSnapshotService {
         maxSupply: outcome.quote.maxSupply,
       },
       { key: id.key, kind },
+      {
+        geckoPoolsAttempted,
+        geckoFetcherMissed: outcome.errors['geckoterminal'] !== undefined,
+      },
     );
     const derivedChange24h = derivedResolution.change;
     // Best-pair creation → ISO (todo 63 + plan todo 72): the ONE ms→ISO
@@ -2875,7 +2949,14 @@ export class AddressSnapshotService {
         kind,
         this.staleMaxAgeMs,
       );
-      if (staleRow !== null) {
+      if (
+        staleRow !== null &&
+        !isIdentitylessTokenShell({
+          kind,
+          status: 'ready',
+          ...staleRow.quote,
+        })
+      ) {
         const staleAsOf = staleRow.createdAt;
         const staleAgeMs = Date.now() - Date.parse(staleRow.createdAt);
         // Trio guard (todo 41c `no-bit-without-age`): a corrupt row
@@ -3058,7 +3139,11 @@ export class AddressSnapshotService {
       sources,
       providerErrors,
     });
-    if (this.cache && snapshot.status !== 'pending') {
+    if (
+      this.cache &&
+      snapshot.status !== 'pending' &&
+      !isIdentitylessTokenShell(snapshot)
+    ) {
       // Robust-nulls (plan todo 19a): pending snapshots are NEVER
       // cached — a cached pending shell freezes a transient miss for
       // the full TTL (P12: `x-cache: HIT`, zero provider traffic).

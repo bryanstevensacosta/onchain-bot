@@ -202,6 +202,10 @@ export class SnapshotAggregatorService {
     };
     const merged: MergeAcc = { ...emptySnapshotQuote() };
     const sources: Array<string> = [];
+    const identityContributors = new Set<string>();
+    const METADATA_IDENTITY_FETCHERS: ReadonlySet<string> = new Set([
+      'evm-rpc',
+    ]);
     for (const fetcher of eligible) {
       const quote = quotes.get(fetcher.name);
       if (quote === undefined) {
@@ -214,11 +218,23 @@ export class SnapshotAggregatorService {
         if (current === null && value !== null && value !== undefined) {
           (merged as Record<string, unknown>)[field] = value;
           contributed = true;
+          if (field === 'symbol' || field === 'name') {
+            identityContributors.add(fetcher.name);
+          }
         }
       }
       if (contributed) {
         sources.push(fetcher.name);
       }
+    }
+    if (
+      (merged.symbol !== null || merged.name !== null) &&
+      identityContributors.size > 0 &&
+      [...identityContributors].every((name) =>
+        METADATA_IDENTITY_FETCHERS.has(name),
+      )
+    ) {
+      merged.identityProvenance = 'metadata';
     }
     const allFailed = sources.length === 0;
     return {

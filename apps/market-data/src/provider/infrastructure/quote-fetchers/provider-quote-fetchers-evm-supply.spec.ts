@@ -37,6 +37,24 @@ const WENCAT_SUPPLY_UI = 1_000_000_000;
 const word = (value: bigint): string =>
   `0x${value.toString(16).padStart(64, '0')}`;
 
+const abiString = (value: string): string => {
+  const data = Buffer.from(value, 'utf8');
+  const paddedLen = Math.ceil(data.length / 32) * 32;
+  const offsetHex = (32n).toString(16).padStart(64, '0');
+  const lenHex = BigInt(data.length).toString(16).padStart(64, '0');
+  const dataHex = Buffer.concat([
+    data,
+    Buffer.alloc(paddedLen - data.length),
+  ]).toString('hex');
+  return `0x${offsetHex}${lenHex}${dataHex}`;
+};
+
+const bytes32String = (value: string): string => {
+  const buf = Buffer.alloc(32);
+  Buffer.from(value, 'utf8').copy(buf, 0, 0, 32);
+  return `0x${buf.toString('hex')}`;
+};
+
 function stubDeps(overrides: Record<string, unknown> = {}): never {
   return {
     dexscreener: { getBestPairSummaryForChain: async () => null },
@@ -95,13 +113,15 @@ describe('evm-rpc supply leg (todo 54: eth_call totalSupply + decimals)', () => 
     expect(QUOTE_FETCHER_COST_TIER['evm-rpc']).toBe('free');
   });
 
-  it('WENCAT: raw 1e27 / 10^18 = 1,000,000,000 exactly (one 2-call batch, selectors pinned)', async () => {
+  it('WENCAT: raw 1e27 / 10^18 = 1,000,000,000 exactly (one 4-call batch, selectors pinned)', async () => {
     const { multicall, tryAggregate } = multicallStub([
       { ok: true, value: WENCAT_TOTAL_SUPPLY_WORD },
       { ok: true, value: WENCAT_DECIMALS_WORD },
+      { ok: false, value: null },
+      { ok: false, value: null },
     ]);
     const quote = await evmRpc(stubDeps({ multicall })).fetch('bsc', WENCAT);
-    expect(quote?.totalSupply).toBe(WENCAT_SUPPLY_UI);
+    expect(quote).toEqual({ totalSupply: WENCAT_SUPPLY_UI });
     // Captured-bytes pin: the todo-52 live raw word tail (1e27).
     expect(WENCAT_TOTAL_SUPPLY_WORD.endsWith('033b2e3c9fd0803ce8000000')).toBe(
       true,
@@ -110,7 +130,120 @@ describe('evm-rpc supply leg (todo 54: eth_call totalSupply + decimals)', () => 
     expect(tryAggregate).toHaveBeenCalledWith('bsc', [
       { target: WENCAT, callData: '0x18160ddd' },
       { target: WENCAT, callData: '0x313ce567' },
+      { target: WENCAT, callData: '0x95d89b41' },
+      { target: WENCAT, callData: '0x06fdde03' },
     ]);
+  });
+
+  it('FallingBunnies/BUNNIES: decodes supply + symbol + name in ONE 4-call batch', async () => {
+    const { multicall, tryAggregate } = multicallStub([
+      { ok: true, value: WENCAT_TOTAL_SUPPLY_WORD },
+      { ok: true, value: WENCAT_DECIMALS_WORD },
+      { ok: true, value: abiString('BUNNIES') },
+      { ok: true, value: abiString('FallingBunnies') },
+    ]);
+    const quote = await evmRpc(stubDeps({ multicall })).fetch('bsc', WENCAT);
+    expect(quote).toEqual({
+      totalSupply: WENCAT_SUPPLY_UI,
+      symbol: 'BUNNIES',
+      name: 'FallingBunnies',
+    });
+    expect(tryAggregate).toHaveBeenCalledTimes(1);
+  });
+
+  it('decodes legacy bytes32 symbol/name (MKR-style)', async () => {
+    const { multicall } = multicallStub([
+      { ok: true, value: WENCAT_TOTAL_SUPPLY_WORD },
+      { ok: true, value: WENCAT_DECIMALS_WORD },
+      { ok: true, value: bytes32String('MKR') },
+      { ok: true, value: bytes32String('Maker') },
+    ]);
+    const quote = await evmRpc(stubDeps({ multicall })).fetch(
+      'ethereum',
+      WENCAT,
+    );
+    expect(quote).toEqual({
+      totalSupply: WENCAT_SUPPLY_UI,
+      symbol: 'MKR',
+      name: 'Maker',
+    });
+  });
+
+  it('partial Multicall3 success: returns only identity when supply/decimals revert', async () => {
+    const { multicall } = multicallStub([
+      { ok: false, value: null },
+      { ok: false, value: null },
+      { ok: true, value: abiString('BUNNIES') },
+      { ok: true, value: abiString('FallingBunnies') },
+    ]);
+    const quote = await evmRpc(stubDeps({ multicall })).fetch('bsc', WENCAT);
+    expect(quote).toEqual({ symbol: 'BUNNIES', name: 'FallingBunnies' });
+  });
+
+  it('EOA/empty-code Multicall3 (ok:true, value:"0x" on all 4 calls) -> null', async () => {
+    const { multicall } = multicallStub([
+      { ok: true, value: '0x' },
+      { ok: true, value: '0x' },
+      { ok: true, value: '0x' },
+      { ok: true, value: '0x' },
+    ]);
+    const quote = await evmRpc(stubDeps({ multicall })).fetch('bsc', WENCAT);
+    expect(quote).toBeNull();
+  });
+
+  it('aggregator merge marks identityProvenance=metadata when only evm-rpc provides identity', async () => {
+    const { multicall } = multicallStub([
+      { ok: true, value: WENCAT_TOTAL_SUPPLY_WORD },
+      { ok: true, value: WENCAT_DECIMALS_WORD },
+      { ok: true, value: abiString('BUNNIES') },
+      { ok: true, value: abiString('FallingBunnies') },
+    ]);
+    const outcome = await new SnapshotAggregatorService().aggregate(
+      'bsc',
+      WENCAT,
+      buildProviderQuoteFetchers(stubDeps({ multicall })),
+    );
+    expect(outcome.quote.symbol).toBe('BUNNIES');
+    expect(outcome.quote.name).toBe('FallingBunnies');
+    expect(outcome.quote.totalSupply).toBe(WENCAT_SUPPLY_UI);
+    expect(outcome.quote.identityProvenance).toBe('metadata');
+    expect(outcome.sources).toEqual(['evm-rpc']);
+  });
+
+  it('aggregator merge keeps market identity and leaves identityProvenance=null when DexScreener also provides identity', async () => {
+    const { multicall } = multicallStub([
+      { ok: true, value: WENCAT_TOTAL_SUPPLY_WORD },
+      { ok: true, value: WENCAT_DECIMALS_WORD },
+      { ok: true, value: abiString('ONCHAIN') },
+      { ok: true, value: abiString('OnchainName') },
+    ]);
+    const fetchers = buildProviderQuoteFetchers(
+      stubDeps({
+        multicall,
+        dexscreener: {
+          getBestPairSummaryForChain: async () => ({
+            priceUsd: 0.00001402,
+            marketCap: null,
+            fdv: 14029,
+            liquidityUsd: null,
+            volume24h: null,
+            priceChange24h: null,
+            baseToken: { address: WENCAT, symbol: 'WENCAT', name: 'WenCat' },
+            quoteToken: { address: null, symbol: null, name: null },
+          }),
+        },
+      }),
+    );
+    const outcome = await new SnapshotAggregatorService().aggregate(
+      'bsc',
+      WENCAT,
+      fetchers,
+    );
+    expect(outcome.quote.symbol).toBe('WENCAT');
+    expect(outcome.quote.name).toBe('WenCat');
+    expect(outcome.quote.identityProvenance).toBeNull();
+    expect(outcome.sources).toContain('dexscreener');
+    expect(outcome.sources).toContain('evm-rpc');
   });
 
   it.each<[string, string, string, number]>([

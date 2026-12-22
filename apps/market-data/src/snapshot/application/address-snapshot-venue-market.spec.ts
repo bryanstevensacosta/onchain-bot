@@ -305,12 +305,12 @@ describe('venue market fill (plan todo 72, fork B)', () => {
     expect(snapshot.priceChange1h).toBe(3.25);
     expect(snapshot.txns1hBuys).toBe(7);
     expect(snapshot.txns1hSells).toBe(3);
-    // The 1h bucket rode the pool response the derivation already paid
-    // for: no hourly call, no day-seed call, and the pool fetches stay
-    // exactly the derivation + venue-leg pair (one each, unchanged).
+    // The 1h bucket rode the pool response the venue leg already paid
+    // for: no hourly call, no day-seed call, and derivation reuses the
+    // successful venue-leg pool fetch (single call instead of two).
     expect(calls.ohlcv).toBe(0);
     expect(calls.day).toBe(0);
-    expect(calls.pools).toBe(2);
+    expect(calls.pools).toBe(1);
     expect(
       snapshot.sources.filter((source) => source === 'geckoterminal'),
     ).toHaveLength(1);

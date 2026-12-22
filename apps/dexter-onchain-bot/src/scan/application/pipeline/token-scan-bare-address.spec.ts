@@ -157,4 +157,60 @@ describe('TokenScanPipeline bare-address support', () => {
       expect(detailed.token.address).toBe(EVM);
     }
   });
+
+  it('runs the EVM sweep concurrently while preserving deterministic tiebreak order', async () => {
+    const started: string[] = [];
+    const resolvers = new Map<
+      string,
+      (value: MarketDataSnapshot | null) => void
+    >();
+    const client = {
+      detectChain: async () => ({ chainId: 'ethereum' }),
+      getSnapshot: (chain: string) =>
+        new Promise<MarketDataSnapshot | null>((resolve) => {
+          started.push(chain);
+          resolvers.set(chain, resolve);
+        }),
+    };
+    const pipeline = new TokenScanPipeline(client as never);
+    const pending = pipeline.resolveDetailed(EVM);
+    // Yield once so detectChain resolves and all candidate calls start.
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(started).toEqual([
+      'ethereum',
+      'base',
+      'bsc',
+      'arbitrum',
+      'polygon',
+      'robinhood',
+    ]);
+    // Resolve out-of-order (robinhood first, ethereum last) with equal
+    // liquidity+FDV: sweep order (ethereum) must still win the tie.
+    resolvers.get('robinhood')?.({
+      ...identity('robinhood', EVM),
+      liquidityUsd: 1000,
+      fdvUsd: 100,
+    });
+    resolvers.get('polygon')?.(null);
+    resolvers.get('arbitrum')?.(null);
+    resolvers.get('bsc')?.(null);
+    resolvers.get('base')?.({
+      ...identity('base', EVM),
+      liquidityUsd: 1000,
+      fdvUsd: 100,
+    });
+    resolvers.get('ethereum')?.({
+      ...identity('ethereum', EVM),
+      liquidityUsd: 1000,
+      fdvUsd: 100,
+    });
+    const detailed = await pending;
+    expect(detailed.status).toBe('resolved');
+    if (detailed.status !== 'resolved') throw new Error('expected resolved');
+    expect(detailed.token.chain).toBe('ethereum');
+    expect(detailed.token.alternatives).toEqual([
+      { chain: 'base', address: EVM, liquidityUsd: 1000 },
+      { chain: 'robinhood', address: EVM, liquidityUsd: 1000 },
+    ]);
+  });
 });

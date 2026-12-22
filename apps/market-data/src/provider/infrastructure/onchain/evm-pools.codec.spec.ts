@@ -1,6 +1,7 @@
 import {
   decodeAddressReturn,
   decodeDecimalsReturn,
+  decodeErc20StringReturn,
   decodeUint128Return,
   decodeUint256Return,
   decodeV2Reserves,
@@ -14,6 +15,8 @@ import {
   v2ReservesToPrice1Per0,
   v4StateViewForChain,
   ERC20_DECIMALS_SELECTOR,
+  ERC20_NAME_SELECTOR,
+  ERC20_SYMBOL_SELECTOR,
   V2_GET_RESERVES_SELECTOR,
   V2_TOKEN0_SELECTOR,
   V3_LIQUIDITY_SELECTOR,
@@ -215,5 +218,88 @@ describe('evm pools codec (selectors derived 2026-10-05)', () => {
     expect(v2ReservesToPrice1Per0(0n, 100n, 6, 18)).toBeNull();
     expect(v2ReservesToPrice1Per0(100n, 0n, 6, 18)).toBeNull();
     expect(sqrtPriceX96ToPrice1Per0(0n, 6, 6)).toBeNull();
+  });
+
+  describe('ERC-20 string return decoder (symbol/name)', () => {
+    function encodeAbiString(value: string): string {
+      const data = Buffer.from(value, 'utf8');
+      const paddedLen = Math.ceil(data.length / 32) * 32;
+      const offsetHex = (32n).toString(16).padStart(64, '0');
+      const lenHex = BigInt(data.length).toString(16).padStart(64, '0');
+      const dataHex = Buffer.concat([
+        data,
+        Buffer.alloc(paddedLen - data.length),
+      ]).toString('hex');
+      return `0x${offsetHex}${lenHex}${dataHex}`;
+    }
+
+    function encodeBytes32String(value: string): string {
+      const buf = Buffer.alloc(32);
+      Buffer.from(value, 'utf8').copy(buf, 0, 0, 32);
+      return `0x${buf.toString('hex')}`;
+    }
+
+    it('pins symbol() and name() selectors', () => {
+      expect(ERC20_SYMBOL_SELECTOR).toBe('0x95d89b41');
+      expect(ERC20_NAME_SELECTOR).toBe('0x06fdde03');
+    });
+
+    it('decodes standard ABI dynamic strings (ASCII and UTF-8 multi-byte)', () => {
+      expect(decodeErc20StringReturn(encodeAbiString('BUNNIES'))).toBe(
+        'BUNNIES',
+      );
+      expect(decodeErc20StringReturn(encodeAbiString('FallingBunnies'))).toBe(
+        'FallingBunnies',
+      );
+      expect(decodeErc20StringReturn(encodeAbiString('🚀 Café'))).toBe(
+        '🚀 Café',
+      );
+      // Trims surrounding whitespace and strips embedded NUL bytes.
+      expect(decodeErc20StringReturn(encodeAbiString('  TOK\0EN  '))).toBe(
+        'TOKEN',
+      );
+    });
+
+    it('decodes legacy bytes32 strings (e.g. MKR)', () => {
+      expect(decodeErc20StringReturn(encodeBytes32String('MKR'))).toBe('MKR');
+      expect(decodeErc20StringReturn(encodeBytes32String('  Maker  '))).toBe(
+        'Maker',
+      );
+    });
+
+    it.each<[string, string]>([
+      ['empty string', ''],
+      ['empty 0x', '0x'],
+      ['odd-length hex', '0x123'],
+      ['non-hex characters', '0xzzzz'],
+      ['short hex (< 32 bytes)', '0x1234'],
+      ['ABI string with offset < 32', `0x${'0'.repeat(128)}`],
+      [
+        'ABI string with offset not multiple of 32',
+        `0x${33n.toString(16).padStart(64, '0')}${'0'.repeat(64)}`,
+      ],
+      [
+        'ABI string with offset past buffer end',
+        `0x${128n.toString(16).padStart(64, '0')}${'0'.repeat(64)}`,
+      ],
+      [
+        'ABI string with length exceeding remaining bytes',
+        `0x${32n.toString(16).padStart(64, '0')}${100n.toString(16).padStart(64, '0')}${'41'.repeat(32)}`,
+      ],
+      ['ABI empty string', encodeAbiString('')],
+      ['ABI whitespace-only string', encodeAbiString('   \t\n  ')],
+      ['ABI control-chars-only string', encodeAbiString('\x00\x01\x07\x1f\x7f')],
+      ['bytes32 all zeroes', encodeBytes32String('')],
+      ['bytes32 whitespace-only', encodeBytes32String('   ')],
+      ['bytes32 control-chars-only', encodeBytes32String('\x00\x02\x0a\x7f')],
+      ['48-byte non-ABI non-bytes32 buffer', `0x${'41'.repeat(48)}`],
+    ])('rejects invalid input: %s -> null', (_label, input) => {
+      expect(decodeErc20StringReturn(input)).toBeNull();
+    });
+
+    it('rejects non-string input without throwing', () => {
+      expect(decodeErc20StringReturn(null as unknown as string)).toBeNull();
+      expect(decodeErc20StringReturn(undefined as unknown as string)).toBeNull();
+    });
   });
 });

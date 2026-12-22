@@ -87,6 +87,8 @@ export const V2_TOKEN0_SELECTOR = '0x0dfe1681';
 export const V2_TOKEN1_SELECTOR = '0xd21220a7';
 export const ERC20_DECIMALS_SELECTOR = '0x313ce567';
 export const ERC20_TOTAL_SUPPLY_SELECTOR = '0x18160ddd';
+export const ERC20_SYMBOL_SELECTOR = '0x95d89b41';
+export const ERC20_NAME_SELECTOR = '0x06fdde03';
 export const V3_SLOT0_SELECTOR = '0x3850c7bd';
 export const V3_LIQUIDITY_SELECTOR = '0x1a686502';
 export const V3_FEE_SELECTOR = '0xddca3f43';
@@ -218,6 +220,54 @@ export function decodeUint128Return(data: string): bigint | null {
   try {
     const word = readWord(data, 0);
     return word === null ? null : word & MASK_128;
+  } catch {
+    return null;
+  }
+}
+
+const ASCII_CONTROL_ONLY = /^[\x00-\x1f\x7f]*$/;
+
+/**
+ * Decode an ERC-20 `symbol()` / `name()` return value.
+ * Supports both standard ABI dynamic `string` (`offset >= 32`,
+ * length-prefixed UTF-8) and legacy fixed `bytes32` (MKR-style).
+ * Returns `null` on malformed, empty, whitespace-only, or
+ * control-chars-only payloads; never throws.
+ */
+export function decodeErc20StringReturn(hex: string): string | null {
+  try {
+    if (typeof hex !== 'string') return null;
+    const raw = strip0x(hex.trim());
+    if (raw === '' || raw.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(raw)) {
+      return null;
+    }
+    const buf = Buffer.from(raw, 'hex');
+    let decoded: string;
+    if (buf.length >= 64) {
+      const offsetBig = BigInt(`0x${buf.subarray(0, 32).toString('hex')}`);
+      if (
+        offsetBig < 32n ||
+        offsetBig % 32n !== 0n ||
+        offsetBig > BigInt(Number.MAX_SAFE_INTEGER)
+      ) {
+        return null;
+      }
+      const offset = Number(offsetBig);
+      if (offset + 32 > buf.length) return null;
+      const lenBig = BigInt(
+        `0x${buf.subarray(offset, offset + 32).toString('hex')}`,
+      );
+      if (lenBig > BigInt(buf.length - (offset + 32))) return null;
+      const len = Number(lenBig);
+      decoded = buf.subarray(offset + 32, offset + 32 + len).toString('utf8');
+    } else if (buf.length === 32) {
+      decoded = buf.toString('utf8');
+    } else {
+      return null;
+    }
+    const cleaned = decoded.replace(/\0/g, '').trim();
+    if (cleaned === '' || ASCII_CONTROL_ONLY.test(cleaned)) return null;
+    return cleaned;
   } catch {
     return null;
   }

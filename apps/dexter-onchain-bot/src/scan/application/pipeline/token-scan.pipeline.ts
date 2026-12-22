@@ -165,8 +165,12 @@ export class TokenScanPipeline implements ScanPipeline {
     // not `not-found`. Client nulls (fetch throw / own-timeout) keep
     // the frozen `not-found` verdict.
     let sawPending = false;
-    for (const candidate of ordered) {
-      const snapshot = await this.marketData.getSnapshot(candidate, bare);
+    const snapshots = await Promise.all(
+      ordered.map((candidate) => this.marketData.getSnapshot(candidate, bare)),
+    );
+    for (let i = 0; i < ordered.length; i += 1) {
+      const candidate = ordered[i];
+      const snapshot = snapshots[i];
       if (snapshot && hasIdentity(snapshot)) {
         hits.push({ chain: candidate, snapshot });
       } else if (snapshot?.status === 'pending') {

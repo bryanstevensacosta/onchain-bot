@@ -34,8 +34,8 @@ describe('snapshot latency budget (plan todo 21)', () => {
       expect(SNAPSHOT_FANOUT_DEADLINE_MS_DEFAULT).toBe(4_000);
     });
 
-    it('existence deadline default is the pinned 800ms', () => {
-      expect(SNAPSHOT_EXISTENCE_DEADLINE_MS_DEFAULT).toBe(800);
+    it('existence deadline default is the pinned 2500ms', () => {
+      expect(SNAPSHOT_EXISTENCE_DEADLINE_MS_DEFAULT).toBe(2_500);
     });
 
     it('aging defaults are N=3 consecutive pendings within 10 minutes', () => {

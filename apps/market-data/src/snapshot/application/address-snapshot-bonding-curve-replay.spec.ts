@@ -101,6 +101,7 @@ function buildReader(options: HarnessOptions): {
 function quoteWithCurve(curve: BondingCurveInfo | null): SnapshotQuote {
   return {
     ...emptySnapshotQuote(),
+    symbol: 'TKN',
     priceUsd: 1,
     fdvUsd: 1_000,
     fdvProvenance: 'computed',

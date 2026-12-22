@@ -27,9 +27,12 @@ import { SolanaRpcService } from 'provider/infrastructure/solana-rpc';
 import type { MulticallClient } from 'provider/infrastructure/alchemy/multicall.service';
 import {
   decodeDecimalsReturn,
+  decodeErc20StringReturn,
   decodeUint256Return,
   encodeNoArgCall,
   ERC20_DECIMALS_SELECTOR,
+  ERC20_NAME_SELECTOR,
+  ERC20_SYMBOL_SELECTOR,
   ERC20_TOTAL_SUPPLY_SELECTOR,
   rawAmountToUiAmount,
 } from 'provider/infrastructure/onchain/evm-pools.codec';
@@ -978,9 +981,19 @@ export function buildProviderQuoteFetchers(
           target: address,
           callData: encodeNoArgCall(ERC20_DECIMALS_SELECTOR),
         },
+        {
+          target: address,
+          callData: encodeNoArgCall(ERC20_SYMBOL_SELECTOR),
+        },
+        {
+          target: address,
+          callData: encodeNoArgCall(ERC20_NAME_SELECTOR),
+        },
       ]);
       const supplyRow = results[0] ?? null;
       const decimalsRow = results[1] ?? null;
+      const symbolRow = results[2] ?? null;
+      const nameRow = results[3] ?? null;
       const supplyHex =
         supplyRow !== null && supplyRow.ok === true ? supplyRow.value : null;
       const decimalsHex =
@@ -991,10 +1004,22 @@ export function buildProviderQuoteFetchers(
       const decimals =
         decimalsHex === null ? null : decodeDecimalsReturn(decimalsHex);
       const totalSupply = rawAmountToUiAmount(raw, decimals);
-      if (totalSupply === null) {
+      const symbol =
+        symbolRow !== null && symbolRow.ok === true && symbolRow.value !== null
+          ? decodeErc20StringReturn(symbolRow.value)
+          : null;
+      const name =
+        nameRow !== null && nameRow.ok === true && nameRow.value !== null
+          ? decodeErc20StringReturn(nameRow.value)
+          : null;
+      if (totalSupply === null && symbol === null && name === null) {
         return null;
       }
-      const quote: Partial<SnapshotQuote> = { totalSupply };
+      const quote: Partial<SnapshotQuote> = {
+        ...(totalSupply !== null ? { totalSupply } : {}),
+        ...(symbol !== null ? { symbol } : {}),
+        ...(name !== null ? { name } : {}),
+      };
       return quote;
     },
   };

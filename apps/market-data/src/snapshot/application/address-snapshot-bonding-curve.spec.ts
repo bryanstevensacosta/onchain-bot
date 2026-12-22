@@ -178,6 +178,7 @@ async function harness(options: HarnessOptions = {}): Promise<Harness> {
         status: 'ready',
         quote: {
           ...emptySnapshotQuote(),
+          symbol: 'TKN',
           priceUsd: 1,
           fdvUsd: 1_000,
           fdvProvenance: 'computed',

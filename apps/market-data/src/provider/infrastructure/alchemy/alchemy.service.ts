@@ -1,4 +1,5 @@
-import { Inject, Injectable, Logger } from '@nestjs/common';
+import https from 'https';
+import { Inject, Injectable, Logger, OnModuleDestroy } from '@nestjs/common';
 import axios from 'axios';
 import { DataProviderPort } from '../../domain/data-provider.port';
 import type { AlchemyConfig } from './alchemy.config';
@@ -53,7 +54,10 @@ const BASE = 'https://eth-mainnet.g.alchemy.com/v2';
  * via `EVM_CHAIN_TRANSPORTS` (`alchemy.chains.ts`) and satisfies the
  * frozen `ChainRpc` contract Lane S/E readers build against.
  */
-export class AlchemyService extends DataProviderPort implements ChainRpc {
+export class AlchemyService
+  extends DataProviderPort
+  implements ChainRpc, OnModuleDestroy
+{
   public readonly name = 'alchemy';
   protected readonly logger = new Logger(AlchemyService.name);
 
@@ -62,6 +66,12 @@ export class AlchemyService extends DataProviderPort implements ChainRpc {
   private readonly drpcApiKey: string;
   private readonly chainstackApiKey: string;
   private readonly chainstackChains: ReadonlySet<string> | null;
+  private readonly httpsAgent = new https.Agent({
+    keepAlive: true,
+    keepAliveMsecs: 30_000,
+    maxSockets: 32,
+    maxFreeSockets: 16,
+  });
   /**
    * Public-rotation state per chain (dexter plan todo 42): in-memory
    * scores + backoffs, reset on deploy by construction. Keyed tiers
@@ -101,6 +111,10 @@ export class AlchemyService extends DataProviderPort implements ChainRpc {
     }
   }
 
+  public onModuleDestroy(): void {
+    this.httpsAgent.destroy();
+  }
+
   // ─────────────────────────────────────────────
   //  JSON-RPC (shared by all methods)
   // ─────────────────────────────────────────────
@@ -130,6 +144,7 @@ export class AlchemyService extends DataProviderPort implements ChainRpc {
       const { data } = await axios.post<JsonRpcResponse<T>>(this.rpcUrl, body, {
         headers: { 'Content-Type': 'application/json' },
         timeout: 8_000,
+        httpsAgent: this.httpsAgent,
       });
       if (data.error) {
         this.logger.debug(
@@ -228,6 +243,7 @@ export class AlchemyService extends DataProviderPort implements ChainRpc {
           headers: { 'Content-Type': 'application/json' },
           timeout: timeoutMs,
           signal: options?.signal,
+          httpsAgent: this.httpsAgent,
         });
         const data = response?.data;
         if (!data) {
@@ -263,7 +279,12 @@ export class AlchemyService extends DataProviderPort implements ChainRpc {
       }
       return null;
     }
-    const rotated = await this.publicRotationCall<T>(chain, method, body);
+    const rotated = await this.publicRotationCall<T>(
+      chain,
+      method,
+      body,
+      options?.signal,
+    );
     if (rotated !== null) return rotated;
     if (!isChainSupported(chain)) {
       this.logger.debug(`Alchemy ${method}: unsupported chain ${chain}`);
@@ -288,15 +309,19 @@ export class AlchemyService extends DataProviderPort implements ChainRpc {
     chain: string,
     method: string,
     body: JsonRpcRequest,
+    signal?: AbortSignal,
   ): Promise<T | null> {
     const rotator = this.publicRotatorFor(chain);
     const now = Date.now();
     for (const url of rotator.orderedEndpoints(now)) {
+      if (signal?.aborted) return null;
       const startedAt = Date.now();
       try {
         const response = await axios.post<JsonRpcResponse<T>>(url, body, {
           headers: { 'Content-Type': 'application/json' },
           timeout: EVM_RPC_TIER_TIMEOUT_MS,
+          signal,
+          httpsAgent: this.httpsAgent,
         });
         const data = response?.data;
         if (!data) {
@@ -437,15 +462,25 @@ export class AlchemyService extends DataProviderPort implements ChainRpc {
    * @see https://docs.alchemy.com/reference/eth-getcode
    */
   public async getCode(address: string): Promise<string | null>;
-  public async getCode(chain: string, address: string): Promise<string | null>;
-  public async getCode(first: string, second?: string): Promise<string | null> {
+  public async getCode(
+    chain: string,
+    address: string,
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<string | null>;
+  public async getCode(
+    first: string,
+    second?: string,
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<string | null> {
     if (second === undefined) {
       return this.rpcCall<string>('eth_getCode', [first, 'latest']);
     }
-    return this.rpcCallForChain<string>(first, 'eth_getCode', [
-      second,
-      'latest',
-    ]);
+    return this.rpcCallForChain<string>(
+      first,
+      'eth_getCode',
+      [second, 'latest'],
+      options,
+    );
   }
 
   /**
@@ -457,11 +492,14 @@ export class AlchemyService extends DataProviderPort implements ChainRpc {
   public async getTransactionCount(
     chain: string,
     address: string,
+    options?: { readonly signal?: AbortSignal },
   ): Promise<string | null> {
-    return this.rpcCallForChain<string>(chain, 'eth_getTransactionCount', [
-      address,
-      'latest',
-    ]);
+    return this.rpcCallForChain<string>(
+      chain,
+      'eth_getTransactionCount',
+      [address, 'latest'],
+      options,
+    );
   }
 
   /**

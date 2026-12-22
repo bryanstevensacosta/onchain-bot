@@ -238,6 +238,38 @@ describe('AddressSnapshotService (serve-stale floor, no background refresh)', ()
     expect(snapshot.stale).toBe(false);
   });
 
+  it('never replays an identity-less ready token row on the serve-stale floor', async () => {
+    const cache: CacheStub = {
+      get: jest.fn(async () => null),
+      set: jest.fn(async () => undefined),
+    };
+    const history = new SnapshotHistoryRepository();
+    await history.save({
+      key: KEY,
+      chain: 'solana',
+      address: ADDRESS.toLowerCase(),
+      kind: 'token',
+      status: 'ready',
+      quote: {
+        ...emptySnapshotQuote(),
+        symbol: null,
+        name: null,
+        totalSupply: 1_000_000_000,
+      },
+      sources: ['evm-rpc'],
+      providerErrors: {},
+    });
+    const { service } = buildService(
+      [failFetcher('dexscreener'), failFetcher('geckoterminal')],
+      cache,
+      history,
+    );
+    const snapshot = await service.getSnapshot(INPUT);
+    expect(snapshot.status).toBe('pending');
+    expect(snapshot.stale).toBe(false);
+    expect(cache.set).not.toHaveBeenCalled();
+  });
+
   it('marks fresh snapshots stale:false with null as-of/age (and caches them)', async () => {
     const cache: CacheStub = {
       get: jest.fn(async () => null),

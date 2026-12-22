@@ -96,6 +96,72 @@ describe('CacheInterceptor (pending bodies bypass the edge cache)', () => {
     expect(cache.set).toHaveBeenCalledTimes(1);
   });
 
+  it('bypasses the edge cache for an identity-less supply-only ready token shell', async () => {
+    const cache = {
+      get: jest.fn(async () => null),
+      set: jest.fn(async () => undefined),
+    };
+    const { interceptor, response } = makeInterceptor(cache);
+    const body = {
+      status: 'ready',
+      kind: 'token',
+      symbol: null,
+      name: null,
+      priceUsd: null,
+      liquidityUsd: null,
+      fdvUsd: null,
+      marketCapUsd: null,
+      totalSupply: 1_000_000_000,
+    };
+    const out = await lastValueFrom(
+      await interceptor.intercept(contextFor(response), {
+        handle: () => of(body),
+      } as never),
+    );
+    expect(out).toEqual(body);
+    expect(cache.set).not.toHaveBeenCalled();
+    expect(response.setHeader).toHaveBeenCalledWith('x-cache', 'MISS');
+  });
+
+  it('still caches ready tokens carrying symbol or priceUsd', async () => {
+    const cache = {
+      get: jest.fn(async () => null),
+      set: jest.fn(async () => undefined),
+    };
+    const { interceptor, response } = makeInterceptor(cache);
+    const withSymbol = {
+      status: 'ready',
+      kind: 'token',
+      symbol: 'TKN',
+      name: null,
+      priceUsd: null,
+      liquidityUsd: null,
+      fdvUsd: null,
+      marketCapUsd: null,
+    };
+    await lastValueFrom(
+      await interceptor.intercept(contextFor(response), {
+        handle: () => of(withSymbol),
+      } as never),
+    );
+    const withPrice = {
+      status: 'ready',
+      kind: 'token',
+      symbol: null,
+      name: null,
+      priceUsd: 1,
+      liquidityUsd: null,
+      fdvUsd: null,
+      marketCapUsd: null,
+    };
+    await lastValueFrom(
+      await interceptor.intercept(contextFor(response), {
+        handle: () => of(withPrice),
+      } as never),
+    );
+    expect(cache.set).toHaveBeenCalledTimes(2);
+  });
+
   it('serves an edge HIT without touching the handler', async () => {
     const cached = { status: 'ready', priceUsd: 9 };
     const cache = {

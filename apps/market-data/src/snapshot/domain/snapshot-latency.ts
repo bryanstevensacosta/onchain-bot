@@ -57,11 +57,12 @@ export const SNAPSHOT_SWR_MIN_AGE_MS = SNAPSHOT_NUMBERS_TTL_SECONDS * 1000;
 export const SNAPSHOT_FANOUT_DEADLINE_MS_DEFAULT = 4_000;
 
 /**
- * Existence-probe deadline in ms (default 800). The probe races this
- * timer; on expiry the verdict is `unresolved` (fail-open — the
- * snapshot proceeds exactly as if no probe existed).
+ * Existence-probe deadline in ms (default 2500). Covers cold DNS/TLS
+ * handshakes to Alchemy from local networks while keeping warm calls
+ * sub-300ms. The probe races this timer and aborts in-flight RPC; on
+ * expiry the verdict is `unresolved` (fail-open).
  */
-export const SNAPSHOT_EXISTENCE_DEADLINE_MS_DEFAULT = 800;
+export const SNAPSHOT_EXISTENCE_DEADLINE_MS_DEFAULT = 2_500;
 
 /** Consecutive-pending escalations before aging turns the card `invalid` (default 3). */
 export const SNAPSHOT_PENDING_AGING_N_DEFAULT = 3;
@@ -111,4 +112,43 @@ export function swrNowNote(ageMs: number): string {
 export function agingEscalationNote(count: number, windowMs: number): string {
   const windowSec = Math.max(0, Math.round(windowMs / 1000));
   return `pending ${count} consecutive times within ${windowSec}s — escalated to invalid (aging, resets on deploy)`;
+}
+
+/** True iff the quote/snapshot carries a non-empty trimmed symbol or name. */
+export function hasSnapshotIdentity(quote: {
+  readonly symbol?: unknown;
+  readonly name?: unknown;
+}): boolean {
+  return (
+    (typeof quote.symbol === 'string' && quote.symbol.trim() !== '') ||
+    (typeof quote.name === 'string' && quote.name.trim() !== '')
+  );
+}
+
+/**
+ * True iff a `ready` token snapshot has neither identity (`symbol`/`name`)
+ * nor any core market field (`priceUsd`, `liquidityUsd`, `fdvUsd`,
+ * `marketCapUsd`). Caching such a shell (e.g. `totalSupply`-only from
+ * `evm-rpc` during a Gecko 429 burst) freezes an unresolvable card for
+ * the full 30s TTL.
+ */
+export function isIdentitylessTokenShell(snapshot: {
+  readonly kind?: unknown;
+  readonly status?: unknown;
+  readonly symbol?: unknown;
+  readonly name?: unknown;
+  readonly priceUsd?: unknown;
+  readonly liquidityUsd?: unknown;
+  readonly fdvUsd?: unknown;
+  readonly marketCapUsd?: unknown;
+}): boolean {
+  return (
+    snapshot.kind === 'token' &&
+    snapshot.status === 'ready' &&
+    !hasSnapshotIdentity(snapshot) &&
+    snapshot.priceUsd === null &&
+    snapshot.liquidityUsd === null &&
+    snapshot.fdvUsd === null &&
+    snapshot.marketCapUsd === null
+  );
 }

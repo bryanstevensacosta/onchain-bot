@@ -61,6 +61,8 @@ async function buildService(options: {
    */
   readonly poolsPerCall?: ReadonlyArray<unknown>;
   readonly poolsCalls?: string[];
+  readonly searchPoolsCalls?: string[];
+  readonly includeGeckoFetcherMiss?: boolean;
   readonly ohlcvCalls?: string[];
   readonly birdeyeCalls?: string[];
   readonly dexscreenerThrows?: boolean;
@@ -88,6 +90,15 @@ async function buildService(options: {
             ? null
             : { priceChange24h: options.nativeChange },
       },
+      ...(options.includeGeckoFetcherMiss === true
+        ? [
+            {
+              name: 'geckoterminal',
+              supportsChains: ['robinhood'],
+              fetch: async () => null,
+            },
+          ]
+        : []),
     ])
     .overrideProvider(LaunchpadDetectorService)
     .useValue({ detectLaunchpad: async () => null })
@@ -113,6 +124,10 @@ async function buildService(options: {
       }),
       getPoolOhlcv: jest.fn(async (_slug: string, pool: string) => {
         options.ohlcvCalls?.push(pool);
+        return null;
+      }),
+      searchPools: jest.fn(async (query: string) => {
+        options.searchPoolsCalls?.push(query);
         return null;
       }),
       getPoolOhlcvDay: jest.fn(async () => null),
@@ -368,6 +383,44 @@ describe('venue fallback from the derivation pool (zero extra Gecko calls)', () 
       kindHint: 'token',
     });
     expect(snapshot.venue).toBeNull();
+  });
+
+  it('reuses empty/null getTokenPools from resolveVenue without a second call', async () => {
+    const poolsCalls: string[] = [];
+    const searchPoolsCalls: string[] = [];
+    const service = await buildService({
+      bestPair: null,
+      pools: [],
+      poolsCalls,
+      searchPoolsCalls,
+    });
+    const snapshot = await service.getSnapshot({
+      chain: 'robinhood',
+      value: STAGEVEIL,
+      kindHint: 'token',
+    });
+    expect(snapshot.venue).toBeNull();
+    expect(poolsCalls).toEqual(['robinhood']);
+  });
+
+  it('skips duplicate searchPools in derivation when geckoterminal fetcher already missed in fan-out', async () => {
+    const poolsCalls: string[] = [];
+    const searchPoolsCalls: string[] = [];
+    const service = await buildService({
+      bestPair: null,
+      pools: [],
+      poolsCalls,
+      searchPoolsCalls,
+      includeGeckoFetcherMiss: true,
+    });
+    const snapshot = await service.getSnapshot({
+      chain: 'robinhood',
+      value: STAGEVEIL,
+      kindHint: 'token',
+    });
+    expect(snapshot.venue).toBeNull();
+    expect(poolsCalls).toEqual(['robinhood']);
+    expect(searchPoolsCalls).toEqual([]);
   });
 });
 

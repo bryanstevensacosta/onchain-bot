@@ -9,6 +9,7 @@ import { Observable, map, of, tap } from 'rxjs';
 import { CacheService } from '../application/cache.service';
 import { CACHE_TTL_KEY } from './cache-ttl.decorator';
 import { SNAPSHOT_EDGE_TTL_SECONDS } from 'snapshot/domain/snapshot-ttl-policy';
+import { isIdentitylessTokenShell } from 'snapshot/domain/snapshot-latency';
 
 const DEFAULT_TTL_SECONDS = SNAPSHOT_EDGE_TTL_SECONDS;
 
@@ -91,5 +92,6 @@ function isNonCacheableBody(body: unknown): boolean {
   }
   const record = body as Record<string, unknown>;
   if (record['status'] === 'pending') return true;
-  return record['stale'] === true;
+  if (record['stale'] === true) return true;
+  return isIdentitylessTokenShell(record);
 }

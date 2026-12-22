@@ -89,6 +89,7 @@ function warmRowSpec(ageMs: number): {
       status: 'ready' as const,
       quote: {
         ...emptySnapshotQuote(),
+        symbol: 'TKN',
         priceUsd: 1,
         fdvUsd: 1_000,
         fdvProvenance: 'computed' as const,
@@ -428,5 +429,142 @@ describe('AddressSnapshotService SWR-now replayable extras (T5)', () => {
     expect(last?.quote).toHaveProperty('launchpad');
     expect(last?.quote).toHaveProperty('venue');
     expect(last?.quote).toHaveProperty('pairCreatedAt');
+  });
+});
+
+describe('AddressSnapshotService identity-less shell guards', () => {
+  it('skips SWR-now for a warm ready token row with totalSupply only (no symbol/name)', async () => {
+    const h = await harness();
+    const createdAt = new Date(Date.now() - MINUTE_MS).toISOString();
+    await h.history.saveSeeded({
+      key,
+      chain: CHAIN,
+      address: TOKEN,
+      kind: 'token',
+      status: 'ready',
+      quote: {
+        ...emptySnapshotQuote(),
+        totalSupply: 1_000_000_000,
+        symbol: null,
+        name: null,
+        priceUsd: null,
+      },
+      sources: ['evm-rpc'],
+      providerErrors: {},
+      createdAt,
+    });
+
+    const card = await h.snapshots.getSnapshot(input);
+    expect(card.stale).toBe(false);
+    expect(card.providerErrors['swr-now']).toBeUndefined();
+    expect(card.priceUsd).toBe(2);
+    expect(h.fetchState.calls).toBe(1);
+    expect(h.snapshots.backgroundRefreshHandle()).toBeNull();
+  });
+
+  it('skips SWR-now for a warm ready token row with priceUsd but no symbol/name', async () => {
+    const h = await harness();
+    const createdAt = new Date(Date.now() - MINUTE_MS).toISOString();
+    await h.history.saveSeeded({
+      key,
+      chain: CHAIN,
+      address: TOKEN,
+      kind: 'token',
+      status: 'ready',
+      quote: {
+        ...emptySnapshotQuote(),
+        priceUsd: 1,
+        symbol: null,
+        name: null,
+      },
+      sources: ['stub-native'],
+      providerErrors: {},
+      createdAt,
+    });
+
+    const card = await h.snapshots.getSnapshot(input);
+    expect(card.stale).toBe(false);
+    expect(card.providerErrors['swr-now']).toBeUndefined();
+    expect(card.priceUsd).toBe(2);
+    expect(h.fetchState.calls).toBe(1);
+    expect(h.snapshots.backgroundRefreshHandle()).toBeNull();
+  });
+
+  it('does not cache a fresh ready supply-only token shell (repeat hits fetchers again)', async () => {
+    const fetchCalls = { count: 0 };
+    const module = await Test.createTestingModule({
+      imports: [
+        ConfigModule.forRoot({ isGlobal: true, ignoreEnvFile: true }),
+        CacheModule,
+        SnapshotModule,
+      ],
+    })
+      .overrideProvider(SNAPSHOT_QUOTE_PROVIDERS)
+      .useValue([
+        {
+          name: 'evm-rpc',
+          supportsChains: [CHAIN],
+          fetch: async (): Promise<Partial<SnapshotQuote>> => {
+            fetchCalls.count += 1;
+            return { totalSupply: 1_000_000_000 };
+          },
+        },
+      ])
+      .overrideProvider(LaunchpadDetectorService)
+      .useValue({ detectLaunchpad: async () => null })
+      .overrideProvider(DirectFastPathService)
+      .useValue({ tryResolve: async () => null })
+      .overrideProvider(ChainCatalogPort)
+      .useValue({
+        findById: async (id: string) => ({
+          id: (id ?? '').trim().toLowerCase(),
+          family: 'EVM',
+          displayName: id,
+          nativeSymbol: 'T',
+          explorerUrl: null,
+          geckoTerminalSlug: id,
+          logoUrl: '',
+        }),
+        listAll: async () => [],
+        listByFamily: async () => [],
+      })
+      .overrideProvider(DexScreenerService)
+      .useValue({
+        getBestPairSummary: async () => null,
+        getBestPairSummaryForChain: async () => null,
+      })
+      .overrideProvider(GeckoTerminalService)
+      .useValue({
+        getTokenPools: async () => null,
+        searchPools: async () => null,
+        getPoolOhlcv: async () => null,
+        getPoolOhlcvDay: async () => null,
+      })
+      .overrideProvider(BirdeyeService)
+      .useValue({ getTokenOhlcv: async () => null })
+      .overrideProvider(DevHoldingsPort)
+      .useValue({ resolve: async () => null })
+      .overrideProvider(AddressExistenceService)
+      .useValue({
+        probe: async () => ({
+          verdict: 'exists',
+          reason: 'contract bytecode present',
+          ms: 1,
+        }),
+      })
+      .compile();
+    modules.push(module);
+    const snapshots = module.get(AddressSnapshotService);
+    const cache = module.get(CacheService);
+
+    const first = await snapshots.getSnapshot(input);
+    expect(first.status).toBe('ready');
+    expect(first.totalSupply).toBe(1_000_000_000);
+    expect(first.symbol).toBeNull();
+    expect(await cache.get(cacheKey)).toBeNull();
+
+    const second = await snapshots.getSnapshot(input);
+    expect(second.status).toBe('ready');
+    expect(fetchCalls.count).toBe(2);
   });
 });
