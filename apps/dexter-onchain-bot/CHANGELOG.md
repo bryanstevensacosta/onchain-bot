@@ -33,6 +33,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Concurrent EVM bare-address sweep (`TokenScanPipeline`, 2026-12-22):**
+  `TokenScanPipeline.sweepCandidates` now probes EVM chains concurrently via
+  `Promise.all` instead of sequentially, cutting worst-case 6-chain EVM sweep
+  latency from 6× sequential to 1× parallel while preserving deterministic chain
+  order and best-pick tiebreaks. Updated `token-scan-bare-address.spec.ts` with
+  concurrency and tiebreak pins; suite `89/1089` green, `tsc --noEmit` clean.
+
 - **`market5mRow` / `marketRow` glued the window row to the previous
   line — and a body-side newline left a blank line instead
   (2026-10-30):** the staging v17 preview (`:4061`) rendered

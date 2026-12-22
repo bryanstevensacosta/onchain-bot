@@ -33,7 +33,7 @@ stays inactive with a warn — verified in the boot log).
 npm run dev                  # DEXTER_PORT=4060 nest start --watch
 npm run build                # nest build (emits dist/main.js)
 npm run start:prod           # node dist/main
-npm test                     # jest --forceExit (75 suites / 815 tests)
+npm test                     # jest --forceExit (89 suites / 1089 tests)
 npm run seed:display-maps -- [--dry-run|--apply] [--file=<path>] [--allow-prod]
                              # manual DisplayMap seed (default DRY-RUN, never bootstrap)
 npx tsc --noEmit -p tsconfig.json
@@ -472,8 +472,9 @@ todo 6 added 10 suites / 35 tests (±0 since); bare-address added
    first): identity on 2+ chains resolves best-pick (highest liquidity,
    tiebreak higher FDV then first-seen — deterministic; `alternatives`
    disclose the rest, plan todo 17 — DELIBERATE reversal of the old
-   never-first-hit rule). The EVM sweep is
-   sequential (6 × timeout worst case); parallelize when p95 matters.
+   never-first-hit rule). The EVM sweep runs concurrently via
+   `Promise.all` (2026-12-22), preserving deterministic chain order and
+   best-pick tiebreaks.
 4. No e2e against a live bot token (unit specs + manual `GET
 /dexter/token` only); needs a sandbox bot before staging.
 5. Deploy workflows exist (staging + prod, Wave 2) and staging now
