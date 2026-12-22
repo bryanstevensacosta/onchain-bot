@@ -251,6 +251,56 @@ describe('AddressExistenceService (dexter plan todo 21b)', () => {
       expect(result.reason).toContain('format');
       expect(calls).toHaveLength(0);
     });
+
+    it('all-lowercase Solana mint -> unresolved (fail-open) with zero RPC calls', async () => {
+      const calls: string[] = [];
+      const result = await probe(
+        'SOLANA',
+        '8e5vraakjndj63wrzwev94thtz4tctphwcurm5c8pump',
+        'token',
+        { solana: solanaOf('missing', calls) },
+      );
+      expect(result.verdict).toBe('unresolved');
+      expect(result.reason).toContain('single-case');
+      expect(calls).toHaveLength(0);
+    });
+
+    it('all-uppercase Solana mint -> unresolved (fail-open) with zero RPC calls', async () => {
+      const calls: string[] = [];
+      const result = await probe(
+        'SOLANA',
+        '8E5VRAAKJNDJ63WRZWEV94THTZ4TCTPHWCURM5C8PUMP',
+        'token',
+        { solana: solanaOf('missing', calls) },
+      );
+      expect(result.verdict).toBe('unresolved');
+      expect(result.reason).toContain('single-case');
+      expect(calls).toHaveLength(0);
+    });
+
+    it('all-digits Solana address still probes RPC normally', async () => {
+      const calls: string[] = [];
+      const result = await probe(
+        'SOLANA',
+        '11111111111111111111111111111111',
+        'token',
+        { solana: solanaOf('exists', calls) },
+      );
+      expect(result.verdict).toBe('exists');
+      expect(calls).toHaveLength(1);
+    });
+
+    it('mixed-case Solana mint still probes RPC and returns missing', async () => {
+      const calls: string[] = [];
+      const result = await probe(
+        'SOLANA',
+        '8e5vrAakJNDJ63WRzweV94THTz4tCTPhWcurm5c8pump',
+        'token',
+        { solana: solanaOf('missing', calls) },
+      );
+      expect(result.verdict).toBe('missing');
+      expect(calls).toHaveLength(1);
+    });
   });
 
   describe('catalog + deadline', () => {

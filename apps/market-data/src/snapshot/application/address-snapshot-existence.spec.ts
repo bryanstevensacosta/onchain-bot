@@ -80,7 +80,7 @@ async function harness(): Promise<Harness> {
     .useValue([
       {
         name: 'stub-native',
-        supportsChains: [CHAIN],
+        supportsChains: [CHAIN, 'solana'],
         fetch: async (): Promise<Partial<SnapshotQuote> | null> => {
           fetchState.calls += 1;
           if (fetchState.mode === 'fail') throw new Error('stub down');
@@ -282,5 +282,39 @@ describe('AddressSnapshotService existence gate (todo 21b acceptance)', () => {
 
     const rows = await h.history.listRecent(50);
     expect(rows[rows.length - 1]?.kind).toBe('unknown');
+  });
+
+  it('isolates Solana short-TTL cache keys by exact base58 casing', async () => {
+    const h = await harness();
+    const wrongCase = '8e5vrAakJNDJ63WRzweV94THTz4tCTPhWcurm5c8PUMP';
+    const canonical = '8e5vrAakJNDJ63WRzweV94THTz4tCTPhWcurm5c8pump';
+
+    h.existence.verdict = 'missing';
+    h.existence.reason = 'no account for mint (getAccountInfo returned null)';
+
+    const firstWrong = await h.snapshots.getSnapshot({
+      chain: 'solana',
+      value: wrongCase,
+      kindHint: 'token' as const,
+    });
+    const secondWrong = await h.snapshots.getSnapshot({
+      chain: 'solana',
+      value: wrongCase,
+      kindHint: 'token' as const,
+    });
+    expect(firstWrong.status).toBe('invalid');
+    expect(secondWrong.status).toBe('invalid');
+    expect(h.existence.calls).toHaveLength(1);
+
+    h.existence.verdict = 'exists';
+    h.existence.reason = 'account present';
+    const canonicalSnapshot = await h.snapshots.getSnapshot({
+      chain: 'solana',
+      value: canonical,
+      kindHint: 'token' as const,
+    });
+    expect(h.existence.calls).toHaveLength(2);
+    expect(canonicalSnapshot.status).toBe('ready');
+    expect(canonicalSnapshot.priceUsd).toBe(2);
   });
 });

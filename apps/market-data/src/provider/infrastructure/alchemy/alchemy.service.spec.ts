@@ -1,3 +1,4 @@
+import https from 'https';
 import axios from 'axios';
 import { AlchemyService } from './alchemy.service';
 
@@ -80,6 +81,23 @@ describe('AlchemyService multi-chain transport (Lane T)', () => {
       signal?: AbortSignal;
     };
     expect(config.signal).toBe(controller.signal);
+  });
+
+  it('uses an IPv4 keep-alive https.Agent and destroys it on module shutdown', async () => {
+    mockedAxios.post.mockResolvedValueOnce(rpcResult('0x'));
+    const svc = service();
+    await svc.getCode('base', '0xabc');
+    const config = mockedAxios.post.mock.calls[0][2] as {
+      httpsAgent?: https.Agent;
+    };
+    expect(config.httpsAgent).toBeInstanceOf(https.Agent);
+    expect(config.httpsAgent?.options).toMatchObject({
+      keepAlive: true,
+      family: 4,
+    });
+    const destroySpy = jest.spyOn(config.httpsAgent!, 'destroy');
+    svc.onModuleDestroy();
+    expect(destroySpy).toHaveBeenCalledTimes(1);
   });
 
   it('routes robinhood via its verified row (todo 24)', async () => {

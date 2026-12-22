@@ -208,6 +208,20 @@ export class AddressExistenceService {
         reason: 'unrecognized Solana address format — fail-open',
       };
     }
+    // Solana Base58 pubkeys are case-sensitive. A single-case address that
+    // contains ASCII letters (e.g. a lowercased copy-paste from a URL or chat)
+    // decodes to a different 32-byte key on-chain, so getAccountInfo would
+    // falsely return `value: null`. Fail open to downstream case-insensitive
+    // indexers (e.g. DexScreener) with zero wasted RPC round-trips.
+    const hasUpper = /[A-Z]/.test(address);
+    const hasLower = /[a-z]/.test(address);
+    if (hasUpper !== hasLower) {
+      return {
+        verdict: 'unresolved',
+        reason:
+          'single-case Solana address (base58 is case-sensitive) — fail-open',
+      };
+    }
     const rpc = this.solanaRpc;
     if (rpc === null || rpc === undefined) {
       return {

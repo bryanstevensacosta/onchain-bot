@@ -66,11 +66,14 @@ export class AlchemyService
   private readonly drpcApiKey: string;
   private readonly chainstackApiKey: string;
   private readonly chainstackChains: ReadonlySet<string> | null;
+  // Prefer IPv4 (`family: 4`) to avoid ~1.1s IPv6 DNS stalls on dual-stack
+  // hosts during cold existence-gate bursts.
   private readonly httpsAgent = new https.Agent({
     keepAlive: true,
     keepAliveMsecs: 30_000,
     maxSockets: 32,
     maxFreeSockets: 16,
+    family: 4,
   });
   /**
    * Public-rotation state per chain (dexter plan todo 42): in-memory

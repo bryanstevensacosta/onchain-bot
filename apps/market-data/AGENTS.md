@@ -1898,11 +1898,16 @@ Etherscan `tokensupply` — raw without decimals; Helius-as-new —
 Solana-only; DeFiLlama/DexScreener-derived).
 
 - `evm-rpc` quote fetcher: `totalSupply()` (`0x18160ddd`) +
-  `decimals()` (`0x313ce567`) in ONE Multicall3 `tryAggregate` (~26 CU
-  flat; the service-internal per-call fallback fires only when the
-  aggregate transport itself misses) across the 8 multicall-verified
-  chains — ethereum/base/bsc/arbitrum/polygon/optimism/unichain/
-  robinhood, pinned TABLE-EQUAL to the non-null
+  `decimals()` (`0x313ce567`) + `symbol()` (`0x95d89b41`) +
+  `name()` (`0x06fdde03`) in ONE Multicall3 `tryAggregate` (~26 CU
+  flat; expanded 2→4 calls on 2026-12-22 with `decodeErc20StringReturn`
+  supporting ABI dynamic `string` and legacy fixed `bytes32` returns;
+  `SnapshotAggregatorService` stamps `identityProvenance: 'metadata'`
+  when `evm-rpc` is the sole contributor of `symbol`/`name`, leaving
+  market fetchers to resolve `'market'`). The service-internal per-call
+  fallback fires only when the aggregate transport itself misses across
+  the 8 multicall-verified chains — ethereum/base/bsc/arbitrum/polygon/
+  optimism/unichain/robinhood, pinned TABLE-EQUAL to the non-null
   `EVM_CHAIN_TRANSPORTS.multicall3` rows. Normalization
   `ui = uint256_raw / 10^decimals` is BigInt-first (`rawAmountToUiAmount`
   in `evm-pools.codec.ts`; `Number(raw)` first would round 1e27-scale
@@ -1929,9 +1934,11 @@ Solana-only; DeFiLlama/DexScreener-derived).
   no storage-slot arithmetic, so a proxy upgrade cannot desync the read.
   Rebasing/deflationary tokens resolve SPOT supply at head block — the
   honest `total` denominator.
-- FDV INVARIANT (todo 38) UNTOUCHED: the leg emits ONLY `totalSupply`
-  and cannot bypass the computed-FDV seam (`fdv = price × (total ?? max)`;
-  `circ` never feeds FDV — it stays an MC input). WENCAT live
+- FDV INVARIANT (todo 38) UNTOUCHED: the leg emits only `totalSupply`
+  plus non-null `symbol`/`name` metadata (never `fdvUsd`,
+  `circulatingSupply`, or `maxSupply`) and cannot bypass the
+  computed-FDV seam (`fdv = price × (total ?? max)`; `circ` never feeds
+  FDV — it stays an MC input). WENCAT live
   (`0xB596…7777`, BSC): raw `1e27` / `10^18` = 1,000,000,000 exactly;
   DexScreener fdv 14029 / price 0.00001402 corroborates (price rounding,
   not a parity pin). Evidence:
@@ -2679,9 +2686,16 @@ on the serve lines (`swrMs` / `existenceMs` / `directMs` / `fanoutMs`
   `SolanaRpcService.probeAccountExistence` over the existing tiers
   (`value: null` → `missing` `no account for mint (getAccountInfo
 returned null)`). Everything else — unknown chain, bad format,
-  transport gap, `SNAPSHOT_EXISTENCE_DEADLINE_MS` (default 800)
-  expiry — is `unresolved` = fail-open (pipeline byte-identical,
-  probe never throws). `missing` short-circuits to `buildInvalidCard`
+  transport gap, `SNAPSHOT_EXISTENCE_DEADLINE_MS` (default 3500; raised
+  from 800 on 2026-12-22 to cover cold two-wave DNS/TLS bursts across
+  6 concurrent EVM chains — warm probes run in 62–70ms) expiry — is
+  `unresolved` = fail-open (pipeline byte-identical, probe never
+  throws; `AbortController` cancels in-flight EVM RPC on expiry). On
+  Solana, single-case inputs containing ASCII letters fail open
+  (`unresolved`, 0 RPC calls) because Base58 is case-sensitive, and the
+  short-TTL `cacheKey` preserves trimmed raw case on Solana so a
+  wrong-case `invalid` entry cannot poison the canonical mint. `missing`
+  short-circuits to `buildInvalidCard`
   - `persistInvalid`: `status: 'invalid'` (new union member; all-null
     quote, `assetId: null`, no fdvAth, `sources: []`,
     `providerErrors: {existence: <reason>}`), persisted + cached 30s
@@ -3261,3 +3275,50 @@ the Raydium CLMM pair that holds USDC on the BASE side —
 deepest base-side, quote-only fallback, chain filter, blank preference,
 withholding both ways) + the updated
 `provider-quote-pair-side.spec.ts`.
+
+## EVM ON-CHAIN IDENTITY, EXISTENCE-GATE & SOLANA CASE HARDENING (2026-12-22)
+
+- **4-call `evm-rpc` Multicall3 batch:** `provider-quote.fetchers.ts` +
+  `evm-pools.codec.ts` batch `[totalSupply, decimals, symbol, name]`
+  (`0x18160ddd`, `0x313ce567`, `0x95d89b41`, `0x06fdde03`) in ONE
+  `tryAggregate` call. `decodeErc20StringReturn` decodes ABI dynamic
+  UTF-8 `string` and legacy fixed `bytes32` returns (rejecting empty,
+  control, or malformed payloads). Only non-null keys are emitted;
+  `fdvUsd`, `circulatingSupply`, and `maxSupply` are never emitted.
+  `SnapshotAggregatorService` sets `identityProvenance: 'metadata'`
+  iff `evm-rpc` is the sole contributor of `symbol`/`name`.
+- **`AlchemyService` IPv4 keep-alive & cancellation:** shared
+  `https.Agent({ keepAlive: true, keepAliveMsecs: 30_000, maxSockets:
+32, maxFreeSockets: 16, family: 4 })`, destroyed in
+  `onModuleDestroy`, plus optional `{ signal?: AbortSignal }` on
+  `getCode`, `getTransactionCount`, and `publicRotationCall`.
+  `AddressExistenceService` aborts in-flight RPCs on deadline expiry.
+  `SNAPSHOT_EXISTENCE_DEADLINE_MS_DEFAULT` is `3_500` ms (raised from
+  `800` → `2_500` → `3_500` to cover cold two-wave DNS/TLS bursts
+  across 6 concurrent EVM chains; warm calls run in `62–70ms`).
+- **GeckoTerminal dedupe:** `resolveVenue` passes
+  `geckoPoolsAttempted` (`ok` | `failed` | `null`) to
+  `resolveDerivedChange24h` → `acquireDerivationCandles` so a
+  successful `getTokenPools` is reused (1 call instead of 2) while
+  failures still retry; duplicate `searchPools` is skipped when
+  `outcome.errors['geckoterminal'] !== undefined`.
+- **Identity-less token shell guards:** `hasSnapshotIdentity` and
+  `isIdentitylessTokenShell` (`snapshot-latency.ts`) prevent
+  `tryServeSwrNow` from serving identity-less `kind === 'token'` rows
+  and keep the serve-stale floor, 30s service cache, and HTTP
+  `CacheInterceptor` from caching/replaying identity-less token shells
+  while preserving price-bearing / `geckoterminal-ath-seed` replays.
+- **Solana Base58 case-sensitivity:** `AddressExistenceService.probeSolana`
+  fails open (`unresolved`, 0 RPC calls) when a Solana address is
+  single-case with ASCII letters (`hasUpper !== hasLower`), letting
+  case-insensitive indexers (e.g. DexScreener) resolve lowercased
+  pastes while mixed-case and all-digit addresses still probe RPC.
+  `AddressSnapshotService.getSnapshot` preserves trimmed raw case in
+  the short-TTL `cacheKey` / singleflight key for Solana (`known.family
+=== 'SOLANA' || known.id === 'solana'`) while `AddressIdVo` and DB
+  keys remain lowercased.
+- **Verified tally (2026-12-22):** `179/179` suites (`1598/1598`
+  tests) green, `tsc --noEmit` clean; live QA green across BSC
+  Flap.sh (`0x867a…` `BUNNIES`), dead EVM (`0x37d4…`), Solana
+  lowercase & canonical (`8e5vraak…` / `8e5vrAak…`), wrong-case cache
+  isolation, and Robinhood (`0x3dDeEA…` `CLAWD`).

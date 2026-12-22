@@ -57,12 +57,12 @@ export const SNAPSHOT_SWR_MIN_AGE_MS = SNAPSHOT_NUMBERS_TTL_SECONDS * 1000;
 export const SNAPSHOT_FANOUT_DEADLINE_MS_DEFAULT = 4_000;
 
 /**
- * Existence-probe deadline in ms (default 2500). Covers cold DNS/TLS
- * handshakes to Alchemy from local networks while keeping warm calls
- * sub-300ms. The probe races this timer and aborts in-flight RPC; on
- * expiry the verdict is `unresolved` (fail-open).
+ * Existence-probe deadline in ms (default 3500). Covers two-wave cold
+ * DNS/TLS bursts across 6 concurrent EVM chains on local networks while
+ * warm calls stay sub-100ms. The probe races this timer and aborts
+ * in-flight RPC; on expiry the verdict is `unresolved` (fail-open).
  */
-export const SNAPSHOT_EXISTENCE_DEADLINE_MS_DEFAULT = 2_500;
+export const SNAPSHOT_EXISTENCE_DEADLINE_MS_DEFAULT = 3_500;
 
 /** Consecutive-pending escalations before aging turns the card `invalid` (default 3). */
 export const SNAPSHOT_PENDING_AGING_N_DEFAULT = 3;

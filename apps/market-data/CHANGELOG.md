@@ -29,6 +29,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **EVM on-chain metadata (`evm-rpc`), existence-gate hardening, identity-less shell guards, and Solana Base58 case handling (2026-12-22):**
+  - Expanded the `evm-rpc` Multicall3 `tryAggregate` batch (`provider-quote.fetchers.ts` + `evm-pools.codec.ts`) from 2 to 4 calls (`totalSupply`, `decimals`, `symbol`, `name`, selectors `0x95d89b41` / `0x06fdde03`) with `decodeErc20StringReturn` supporting ABI dynamic `string` and legacy fixed `bytes32` returns. `SnapshotAggregatorService` stamps `identityProvenance: 'metadata'` when `evm-rpc` is the sole contributor of `symbol`/`name` (leaving market fetchers to resolve `'market'`), resolving non-DexScreener EVM tokens (e.g. BSC Flap.sh `BUNNIES`/`FallingBunnies`) with zero extra RPC round trips.
+  - Raised `SNAPSHOT_EXISTENCE_DEADLINE_MS_DEFAULT` from `800ms` to `3500ms` (`snapshot-latency.ts`) to cover cold two-wave DNS/TLS bursts across 6 concurrent EVM chains (warm probes run in `62–70ms`), added IPv4 keep-alive `https.Agent` (`keepAlive: true`, `family: 4`, destroyed on `OnModuleDestroy`) and `AbortSignal` cancellation to `AlchemyService` / `AddressExistenceService`, and deduplicated `GeckoTerminalService.getTokenPools`/`searchPools` calls between `resolveVenue` and `resolveDerivedChange24h`.
+  - Added `hasSnapshotIdentity` and `isIdentitylessTokenShell` (`snapshot-latency.ts`): `tryServeSwrNow` skips identity-less `kind === 'token'` rows, and the serve-stale floor, 30s service cache, and HTTP `CacheInterceptor` refuse to cache/replay identity-less token shells while preserving price-bearing / ATH-seed historical replays.
+  - Solana Base58 case-sensitivity (`address-existence.service.ts`, `address-snapshot.service.ts`): `probeSolana` fails open (`unresolved`, 0 RPC calls) on single-case Solana inputs containing ASCII letters (e.g. lowercased copy-paste) so case-insensitive indexers like DexScreener still resolve them, while mixed-case and all-digit addresses probe RPC normally; short-TTL `cacheKey` preserves trimmed raw case on Solana so a wrong-case `invalid` entry cannot poison the canonical mixed-case mint for 30s.
+  - Verified: `179/179` suites (`1598/1598` tests) green, `tsc --noEmit` clean, live QA green on BSC (`0x867a…`), dead EVM (`0x37d4…`), Solana lowercase & canonical (`8e5vraak…` / `8e5vrAak…`), wrong-case isolation, and Robinhood (`0x3dDeEA…`).
+
 - **`launchpad`/`venue`/`pairCreatedAt` vanished on SWR serves
   (2026-11-04, rick-compact-card §10.20.7 T5):** the three were
   LIVE-ONLY — `tryServeSwrNow` pinned them to `null` — and

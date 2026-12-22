@@ -1448,9 +1448,15 @@ export class AddressSnapshotService {
       .listProviders()
       .filter((provider) => provider.supportsChains.includes(known.id))
       .map((provider) => provider.name);
-    // Normalization IS `AddressIdVo` (no new function by design):
-    // the singleflight key is the same normalized cache key below.
-    const cacheKey = `snapshot:${id.chain}:${id.address}:${id.kind}`;
+    // Normalization IS `AddressIdVo` for case-insensitive EVM addresses.
+    // Solana Base58 addresses are case-sensitive: preserve raw trimmed case
+    // in the short-TTL cache/singleflight key so a wrong-case `invalid`
+    // verdict cannot poison the canonical mixed-case mint for 30s.
+    const cacheAddress =
+      known.family === 'SOLANA' || known.id === 'solana'
+        ? input.value.trim()
+        : id.address;
+    const cacheKey = `snapshot:${id.chain}:${cacheAddress}:${id.kind}`;
     const run = (): Promise<AddressSnapshot> =>
       this.getSnapshotInner({
         knownId: known.id,
