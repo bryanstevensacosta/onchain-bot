@@ -60,7 +60,6 @@ import {
   type GeckoTerminalPoolResource,
 } from 'provider/infrastructure/geckoterminal';
 import { BirdeyeService } from 'provider/infrastructure/birdeye';
-import { BIRDEYE_SUPPORTED_CHAINS } from 'provider/infrastructure/birdeye/birdeye.service';
 import {
   GECKO_NETWORK_SLUGS,
   GECKO_SUPPORTED_CHAINS,
@@ -75,21 +74,9 @@ import {
 } from '../domain/snapshot-venue';
 export { dexscreenerPoolSide, nonEmptyTrimmed, toIsoPairCreatedAt };
 import { launchpadInfo } from 'launchpad/domain/launchpad-table';
-import {
-  deriveChange24hFromOhlcv,
-  OHLC_CHANGE_PAST_TOLERANCE_MS,
-  OHLC_CHANGE_WINDOW_MS,
-  type OhlcvCandle,
-} from '../domain/snapshot-ohlcv-change';
-import {
-  buildOhlcvSeedRows,
-  deriveOutrightVsLiveChange,
-  OHLC_BACKFILL_SOURCE,
-  OHLC_BACKFILL_SOURCE_BIRDEYE,
-  OHLC_BACKFILL_WINDOW_MS,
-} from '../domain/snapshot-ohlcv-backfill';
 import { SnapshotHistoryRepository } from '../infrastructure/snapshot-history.repository';
 import { SnapshotFdvAthService } from './snapshot-fdv-ath.service';
+import { SnapshotOhlcvDerivationService } from './snapshot-ohlcv-derivation.service';
 import {
   deriveSnapshotNullReason,
   SnapshotNullMetricsService,
@@ -150,7 +137,6 @@ import type { SnapshotHistoryRow } from '../infrastructure/snapshot-history.repo
 import type { SnapshotFdvAth } from '../domain/snapshot-fdv-ath';
 import { SNAPSHOT_BONDING_CURVE_REPLAY_MAX_AGE_MS } from '../domain/snapshot-bonding-curve-replay';
 import { SNAPSHOT_EXTRAS_REPLAY_MAX_AGE_MS } from '../domain/snapshot-extras-replay';
-import type { VenueMarketReading } from '../domain/snapshot-venue-market';
 
 /**
  * GeckoTerminal launchpad hints the snapshot seam accepts (dexter plan
@@ -488,13 +474,24 @@ export class AddressSnapshotService {
     @Optional()
     @Inject(SnapshotFdvAthService)
     private readonly injectedFdvAth: SnapshotFdvAthService | null = null,
+    @Optional()
+    @Inject(SnapshotOhlcvDerivationService)
+    private readonly injectedOhlcvDerivation: SnapshotOhlcvDerivationService | null = null,
   ) {
     this.fdvAthService =
       this.injectedFdvAth ??
       new SnapshotFdvAthService(this.history, this.geckoterminal);
+    this.ohlcvDerivationService =
+      this.injectedOhlcvDerivation ??
+      new SnapshotOhlcvDerivationService(
+        this.history,
+        this.geckoterminal,
+        this.birdeye,
+      );
   }
 
   private readonly fdvAthService: SnapshotFdvAthService;
+  private readonly ohlcvDerivationService: SnapshotOhlcvDerivationService;
 
   /** In-flight half-open probe key (at most ONE globally — the single cheapest-fetcher probe). */
   private halfOpenProbeInFlight: string | null = null;
@@ -807,371 +804,6 @@ export class AddressSnapshotService {
         source: null,
         geckoPoolsAttempted: { status: 'failed' },
       };
-    }
-  }
-
-  /**
-   * OHLC-derived 24h change (dexter plan todos 33 + 46 + 55, fallback leg).
-   *
-   * PRECEDENCE (structural, not advisory): a non-null `nativeChange`
-   * — i.e. ANY native field surviving the fan-out merge (DexScreener,
-   * Birdeye, CoinGecko, Moralis, Gecko `/info` itself) — returns null
-   * here with ZERO extra calls, so natives always win. The leg fires
-   * only when every native is null. Source ladder (todo 55):
-   *
-   * 1. Gecko pool route (keyless, preferred, unchanged): pool discovery
-   *    (same two-step as the gecko fetcher: `getTokenPools`, then
-   *    `searchPools` on miss) plus ONE `hour/aggregate=1` OHLC call.
-   * 2. When that yields NO candles (no pool row at all — the WENCAT
-   *    class — or an empty fetch), the keyed Birdeye token-level route
-   *    (`/defi/v3/ohlcv`, `type=1H` over the seed window) backs the leg
-   *    instead, tagged `birdeye-ohlcv` end-to-end so seeds/provenance
-   *    never claim Gecko for data Gecko did not index.
-   *
-   * The exact-24h-window math and the backfill below are IDENTICAL for
-   * both sources. Anything missing or out-of-window resolves null
-   * (fail-open, never throws — same contract as `resolveVenue` above).
-   *
-   * TODO 46 (backfill, camino al 0% honesto): the acquired candles
-   * ALSO seed history once per pool (`seedOhlcvBackfill` — candle-time
-   * `createdAt`, idempotent via `unique(key, createdAt)`), and the
-   * derivation prefers outright-24h-vs-now-live (history anchor vs
-   * the current merged price, strictly fresher than any candle)
-   * over the candle-pure math (kept as fallback for the
-   * no-live-price/pending shape). Seeding piggybacks THIS fetch —
-   * no dedicated backfill fetch ever exists.
-   */
-  private async resolveDerivedChange24h(
-    chain: string,
-    address: string,
-    nativeChange: number | null,
-    live: {
-      readonly priceUsd: number | null;
-      readonly totalSupply: number | null;
-      readonly maxSupply: number | null;
-    },
-    identity: { readonly key: string; readonly kind: string },
-    options?: {
-      readonly geckoPoolsAttempted?:
-        | {
-            readonly status: 'ok';
-            readonly pools: ReadonlyArray<GeckoTerminalPoolResource> | null;
-          }
-        | { readonly status: 'failed' }
-        | null;
-      readonly geckoFetcherMissed?: boolean;
-    },
-  ): Promise<{
-    readonly change: number | null;
-    readonly seeded: number;
-    readonly source: string | null;
-    /**
-     * Venue market reading harvested by the candle-acquisition leg (plan
-     * todo 72, fork B). Travels even when the derivation itself resolves
-     * null: it is an independent fill for the quote, not a candle
-     * product.
-     */
-    readonly market: VenueMarketReading | null;
-  }> {
-    if (nativeChange !== null && nativeChange !== undefined) {
-      // Native wins: zero calls, zero seeds, zero fill.
-      return { change: null, seeded: 0, source: null, market: null };
-    }
-    const nowMs = Date.now();
-    const acquired = await this.acquireDerivationCandles(
-      chain,
-      address,
-      nowMs,
-      options,
-    );
-    if (acquired === null) {
-      return { change: null, seeded: 0, source: null, market: null };
-    }
-    if (acquired.market !== null && acquired.market.priceChange24h !== null) {
-      // Venue-change path (fork B): the picked pool's h24 percentage is
-      // a real native reading, so it wins the derivation. NO candles
-      // were fetched (`source: null` keeps `geckoterminal-ohlcv` out of
-      // `sources`); the fill's own provenance is `geckoterminal`, added
-      // by the seam. The backfill does not run for this class — native
-      // change means no candle history, exactly like any other native.
-      return {
-        change: acquired.market.priceChange24h,
-        seeded: 0,
-        source: null,
-        market: acquired.market,
-      };
-    }
-    try {
-      const seeded = await this.seedOhlcvBackfill(
-        identity.key,
-        identity.kind,
-        chain,
-        address,
-        acquired.candles,
-        live,
-        nowMs,
-        acquired.source,
-      );
-      const outright = await this.resolveOutrightVsLiveChange(
-        chain,
-        address,
-        live.priceUsd,
-        nowMs,
-      );
-      if (outright !== null) {
-        return {
-          change: outright,
-          seeded,
-          source: acquired.source,
-          market: acquired.market,
-        };
-      }
-      return {
-        change: deriveChange24hFromOhlcv(acquired.candles, nowMs),
-        seeded,
-        source: acquired.source,
-        market: acquired.market,
-      };
-    } catch {
-      // The fill is independent of the derivation (and was already
-      // fetched) — never drop it on a seeding/anchor error.
-      return {
-        change: null,
-        seeded: 0,
-        source: null,
-        market: acquired.market,
-      };
-    }
-  }
-
-  /**
-   * Candle acquisition ladder (todo 55): Gecko pool route first — once
-   * it has PICKED a pool its answer is final-shape (possibly empty,
-   * which pre-55 used to proceed to the history-anchor attempt with
-   * zero seeds; that fidelity is preserved below). Only a candle-less
-   * Gecko answer escalates to the keyed Birdeye token-level route
-   * (WENCAT class). `null` = no source served candles → the caller
-   * answers the pre-55 dead-end shape (`{change: null, seeded: 0}`)
-   * WITHOUT a history-anchor attempt, exactly like the old no-pick /
-   * gecko-threw branches.
-   *
-   * Plan todo 72 (fork B): the SAME picked pool also carries the market
-   * numbers the quote is missing (`liquidityUsd`, `volume24hUsd`,
-   * `priceChange24h`, `poolCreatedAtMs`) — harvested here at zero extra
-   * cost. When the pick answers the 24h change itself, this leg returns
-   * IMMEDIATELY (no OHLC call, no backfill): that percentage is a native
-   * reading and the caller lets it win with `source: null`.
-   */
-  private async acquireDerivationCandles(
-    chain: string,
-    address: string,
-    nowMs: number,
-    options?: {
-      readonly geckoPoolsAttempted?:
-        | {
-            readonly status: 'ok';
-            readonly pools: ReadonlyArray<GeckoTerminalPoolResource> | null;
-          }
-        | { readonly status: 'failed' }
-        | null;
-      readonly geckoFetcherMissed?: boolean;
-    },
-  ): Promise<{
-    readonly candles: ReadonlyArray<OhlcvCandle> | null;
-    readonly source: string;
-    /**
-     * Market numbers carried by the pool this leg already picked (plan
-     * todo 72, fork B). Harvested from the SAME `selectPoolQuote`
-     * result the OHLC route consumes — zero extra calls, outside the
-     * 400ms tail budget. `null` when no pool was picked or the Gecko
-     * leg died.
-     */
-    readonly market: VenueMarketReading | null;
-  } | null> {
-    let geckoPicked = false;
-    let geckoAnswered = false;
-    let candles: ReadonlyArray<OhlcvCandle> | null = null;
-    let market: VenueMarketReading | null = null;
-    if (
-      this.geckoterminal !== null &&
-      this.geckoterminal !== undefined &&
-      GECKO_SUPPORTED_CHAINS.includes(chain)
-    ) {
-      try {
-        const slug = GECKO_NETWORK_SLUGS[chain] ?? chain;
-        const attempted = options?.geckoPoolsAttempted ?? null;
-        const pools =
-          attempted?.status === 'ok'
-            ? attempted.pools
-            : await this.geckoterminal.getTokenPools(slug, address);
-        let pick = selectPoolQuote(pools, address);
-        if (pick === null && options?.geckoFetcherMissed !== true) {
-          const searchPools = this.geckoterminal.searchPools?.bind(
-            this.geckoterminal,
-          );
-          if (typeof searchPools === 'function') {
-            pick = selectPoolQuote(await searchPools(address), address);
-          }
-        }
-        if (pick !== null) {
-          market = {
-            dexId: pick.dexId,
-            liquidityUsd: pick.liquidityUsd,
-            volume24hUsd: pick.volume24hUsd,
-            priceChange24h: pick.priceChange24h,
-            volume1hUsd: pick.volume1hUsd,
-            priceChange1h: pick.priceChange1h,
-            txns1hBuys: pick.txns1hBuys,
-            txns1hSells: pick.txns1hSells,
-            poolCreatedAtMs: pick.poolCreatedAtMs,
-          };
-          // Fork B (plan todo 72): the picked pool answers the 24h change
-          // itself, so that number IS a native reading — the OHLC
-          // derivation and its backfill are unnecessary. Returning here
-          // skips the hour call entirely (zero extra HTTP); the caller
-          // returns the venue change with `source: null`, so no
-          // `geckoterminal-ohlcv` provenance is claimed for a candle
-          // series we never fetched.
-          if (market.priceChange24h !== null) {
-            return { candles: null, source: OHLC_BACKFILL_SOURCE, market };
-          }
-        }
-        if (pick !== null && pick.poolAddress !== null) {
-          geckoPicked = true;
-          candles = await this.geckoterminal.getPoolOhlcv(
-            slug,
-            pick.poolAddress,
-            pick.side ?? 'base',
-          );
-          geckoAnswered = true;
-        } else {
-          // Definitive no-pool answer (pre-55 early return).
-          geckoAnswered = true;
-        }
-      } catch {
-        // Gecko leg dead — the keyed fallback below may still serve.
-      }
-    }
-    let source: string | null =
-      candles !== null && candles.length > 0 ? OHLC_BACKFILL_SOURCE : null;
-    if (
-      source === null &&
-      this.birdeye !== null &&
-      this.birdeye !== undefined &&
-      BIRDEYE_SUPPORTED_CHAINS.includes(chain)
-    ) {
-      try {
-        const tokenCandles = await this.birdeye.getTokenOhlcv(
-          address,
-          chain,
-          '1H',
-          Math.floor((nowMs - OHLC_BACKFILL_WINDOW_MS) / 1000),
-          Math.floor(nowMs / 1000),
-        );
-        if (tokenCandles !== null && tokenCandles.length > 0) {
-          candles = tokenCandles;
-          source = OHLC_BACKFILL_SOURCE_BIRDEYE;
-        }
-      } catch {
-        // Fallback dead — keep whatever the Gecko leg produced.
-      }
-    }
-    if (source === null) {
-      // No candles from either source. Pre-55 fidelity: a picked Gecko
-      // answer that came back empty still proceeds (zero seeds; the
-      // history-anchor attempt stands); every other dead end skips.
-      if (geckoPicked && geckoAnswered) {
-        return { candles, source: OHLC_BACKFILL_SOURCE, market };
-      }
-      if (market !== null) {
-        // A pool was picked (and carried market numbers) but no candle
-        // source served it. The numbers are still legitimately ours —
-        // hand them up with no candles to seed.
-        return { candles: null, source: OHLC_BACKFILL_SOURCE, market };
-      }
-      return null;
-    }
-    return { candles, source, market };
-  }
-
-  /**
-   * One-time per-pool OHLC seed (dexter plan todo 46; source-aware
-   * todo 55). Builds rows from the derivation fetch's candles (same
-   * merged supply the FDV seam seals this encounter with) and persists
-   * them with candle-time `createdAt`, tagged with the ACTUAL source
-   * that produced them (`geckoterminal-ohlcv` | `birdeye-ohlcv`).
-   * Fail-open: any store error degrades to zero seeded (the change leg
-   * below still runs on the candles). Returns the count of newly
-   * inserted rows (collisions report 0).
-   */
-  private async seedOhlcvBackfill(
-    key: string,
-    kind: string,
-    chain: string,
-    address: string,
-    candles: ReadonlyArray<OhlcvCandle> | null,
-    live: {
-      readonly totalSupply: number | null;
-      readonly maxSupply: number | null;
-    },
-    nowMs: number,
-    source: string,
-  ): Promise<number> {
-    try {
-      const rows = buildOhlcvSeedRows(
-        candles,
-        {
-          key,
-          chain,
-          address,
-          kind,
-          totalSupply: live.totalSupply,
-          maxSupply: live.maxSupply,
-          source,
-        },
-        nowMs,
-      );
-      let seeded = 0;
-      for (const row of rows) {
-        const saved = await this.history.saveSeeded(row);
-        if (saved !== null) seeded += 1;
-      }
-      if (seeded > 0) {
-        this.logger.debug(
-          `ohlcv-backfill seeded chain=${chain} address=${address} rows=${seeded}`,
-        );
-      }
-      return seeded;
-    } catch {
-      return 0;
-    }
-  }
-
-  /**
-   * Outright-24h vs now-live (dexter plan todo 46): the past anchor
-   * is the history row (backfill + live — the seed above runs BEFORE
-   * this read, so the first encounter already anchors on its own
-   * candles) nearest to exactly-24h-ago within ±2h; the now-leg is
-   * the current merged price. Gaps (no anchor, no live price) → null.
-   * Fail-open: any history error answers null (the candle-pure
-   * fallback still runs at the call above).
-   */
-  private async resolveOutrightVsLiveChange(
-    chain: string,
-    address: string,
-    livePriceUsd: number | null,
-    nowMs: number,
-  ): Promise<number | null> {
-    try {
-      const anchor = await this.history.findAnchorAt(
-        chain,
-        address,
-        nowMs - OHLC_CHANGE_WINDOW_MS,
-        OHLC_CHANGE_PAST_TOLERANCE_MS,
-      );
-      return deriveOutrightVsLiveChange(anchor?.quote?.priceUsd, livePriceUsd);
-    } catch {
-      return null;
     }
   }
 
@@ -2400,21 +2032,22 @@ export class AddressSnapshotService {
     // leg to near-always-null). Fires only when the merged quote has
     // no native change, so healthy snapshots pay zero extra calls;
     // gap-path snapshots (already slow/pending-bound) absorb the leg.
-    const derivedResolution = await this.resolveDerivedChange24h(
-      knownId,
-      inputValue,
-      outcome.quote.priceChange24h,
-      {
-        priceUsd: outcome.quote.priceUsd,
-        totalSupply: outcome.quote.totalSupply,
-        maxSupply: outcome.quote.maxSupply,
-      },
-      { key: id.key, kind },
-      {
-        geckoPoolsAttempted,
-        geckoFetcherMissed: outcome.errors['geckoterminal'] !== undefined,
-      },
-    );
+    const derivedResolution =
+      await this.ohlcvDerivationService.resolveDerivedChange24h(
+        knownId,
+        inputValue,
+        outcome.quote.priceChange24h,
+        {
+          priceUsd: outcome.quote.priceUsd,
+          totalSupply: outcome.quote.totalSupply,
+          maxSupply: outcome.quote.maxSupply,
+        },
+        { key: id.key, kind },
+        {
+          geckoPoolsAttempted,
+          geckoFetcherMissed: outcome.errors['geckoterminal'] !== undefined,
+        },
+      );
     const derivedChange24h = derivedResolution.change;
     // Best-pair creation → ISO (todo 63 + plan todo 72): the ONE ms→ISO
     // step, now AFTER the derivation because the venue pick harvested
