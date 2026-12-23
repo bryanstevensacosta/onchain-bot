@@ -43,40 +43,46 @@ import {
   buildReplayedSnapshotCard,
   mergeVenueAndPairCreatedAt,
   sealSnapshotQuote,
-  toBondingCurveInfo,
 } from '../domain/snapshot-card.builder';
 import { SnapshotAggregatorService } from 'aggregators/application/snapshot-aggregator.service';
 import type { AggregationOutcome } from 'aggregators/application/snapshot-aggregator.service';
 import { AggregationPolicyPort } from 'aggregators/domain/aggregation-policy.port';
-import {
-  DETECTOR_SLOW_LEG_TIMEOUT_MS_DEFAULT,
-  LaunchpadDetectorService,
-  resolveDetectorSlowLegTimeoutMs,
-} from 'launchpad/application/launchpad-detector.service';
+import { LaunchpadDetectorService } from 'launchpad/application/launchpad-detector.service';
 import type { LaunchpadInfo } from 'launchpad/domain/launchpad-info';
 import { DexScreenerService } from 'provider/infrastructure/dexscreener';
-import {
-  GeckoTerminalService,
-  type GeckoTerminalPoolResource,
-} from 'provider/infrastructure/geckoterminal';
+import { GeckoTerminalService } from 'provider/infrastructure/geckoterminal';
 import { BirdeyeService } from 'provider/infrastructure/birdeye';
 import {
-  GECKO_NETWORK_SLUGS,
-  GECKO_SUPPORTED_CHAINS,
-} from 'provider/infrastructure/quote-fetchers/provider-quote.fetchers';
-import { selectPoolQuote } from 'provider/infrastructure/geckoterminal';
-import {
+  toIsoPairCreatedAt,
+  type SnapshotVenue,
+} from '../domain/snapshot-venue';
+export {
   dexscreenerPoolSide,
   nonEmptyTrimmed,
   toIsoPairCreatedAt,
-  toVenueOrNull,
-  type SnapshotVenue,
 } from '../domain/snapshot-venue';
-export { dexscreenerPoolSide, nonEmptyTrimmed, toIsoPairCreatedAt };
-import { launchpadInfo } from 'launchpad/domain/launchpad-table';
 import { SnapshotHistoryRepository } from '../infrastructure/snapshot-history.repository';
 import { SnapshotFdvAthService } from './snapshot-fdv-ath.service';
 import { SnapshotOhlcvDerivationService } from './snapshot-ohlcv-derivation.service';
+import {
+  GECKO_HINT_LAUNCHPADS,
+  METADATA_IDENTITY_BUDGET_MS,
+  runTailCapped,
+  SNAPSHOT_PUMP_CURVE_TIMEOUT_MS,
+  SNAPSHOT_TAIL_CONCURRENCY,
+  SNAPSHOT_TAIL_EXTRA_TIMEOUT_MS,
+  SNAPSHOT_TAIL_LAUNCHPAD_TIMEOUT_MS_DEFAULT,
+  SnapshotTailEnrichmentService,
+} from './snapshot-tail-enrichment.service';
+export {
+  GECKO_HINT_LAUNCHPADS,
+  METADATA_IDENTITY_BUDGET_MS,
+  runTailCapped,
+  SNAPSHOT_PUMP_CURVE_TIMEOUT_MS,
+  SNAPSHOT_TAIL_CONCURRENCY,
+  SNAPSHOT_TAIL_EXTRA_TIMEOUT_MS,
+  SNAPSHOT_TAIL_LAUNCHPAD_TIMEOUT_MS_DEFAULT,
+};
 import {
   deriveSnapshotNullReason,
   SnapshotNullMetricsService,
@@ -97,7 +103,6 @@ import {
 } from 'provider/infrastructure/onchain/evm-tolerance';
 import { DiscoveryCacheService } from './discovery-cache.service';
 import { OnchainSolanaReaderService } from 'provider/infrastructure/onchain/onchain-solana.reader';
-import type { BondingCurveReading } from 'provider/infrastructure/onchain/onchain-solana.reader';
 import { GoplusService } from 'provider/infrastructure/goplus';
 import { SingleflightService } from './singleflight.service';
 import {
@@ -118,17 +123,6 @@ import {
   swrNowNote,
 } from '../domain/snapshot-latency';
 import {
-  goplusChainId,
-  HONEYPOT_TRANSIENT_NOTE,
-  HoneypotNegativeMemo,
-  resolveHoneypotEnabled,
-  resolveHoneypotTimeoutMs,
-  resolveSimVerdictEnabled,
-  type HoneypotProbe,
-  type HoneypotReading,
-  type LpLockReading,
-} from '../domain/snapshot-honeypot';
-import {
   AddressExistenceService,
   type ExistenceProbeResult,
 } from './address-existence.service';
@@ -137,56 +131,6 @@ import type { SnapshotHistoryRow } from '../infrastructure/snapshot-history.repo
 import type { SnapshotFdvAth } from '../domain/snapshot-fdv-ath';
 import { SNAPSHOT_BONDING_CURVE_REPLAY_MAX_AGE_MS } from '../domain/snapshot-bonding-curve-replay';
 import { SNAPSHOT_EXTRAS_REPLAY_MAX_AGE_MS } from '../domain/snapshot-extras-replay';
-
-/**
- * GeckoTerminal launchpad hints the snapshot seam accepts (dexter plan
- * todo 72). A token `/info` `gt_category_ids` entry is NOT an origin
- * proof: the array order is not origin-first and its vocabulary overlaps
- * venues. The seam therefore accepts ONLY ids on this allowlist, ONLY
- * when the origin detector (tail) resolved nothing, and ONLY for
- * `solana` + `kind=token`. Grow this set one id at a time and only with
- * a fresh live probe of that launchpad — never derive an id from a mint
- * suffix or a venue id.
- */
-export const GECKO_HINT_LAUNCHPADS: ReadonlySet<string> = new Set(['pump-fun']);
-
-/**
- * Snapshot-tail budgets (dexter plan todo 29 — the tail is the
- * launchpad/venue/dev extras that run AFTER the quote fan-out; the
- * 28 re-measurement attributes ~2.5-6s of cold p95 to this tail).
- */
-export const SNAPSHOT_TAIL_CONCURRENCY = 3;
-export const SNAPSHOT_TAIL_EXTRA_TIMEOUT_MS = 400;
-/**
- * Metadata-identity budget (dexter plan todo 39): the post-merge
- * last-resort Metaplex read runs ONLY when the merged quote names
- * nothing, so the healthy path pays zero. Own deadline, fail-open.
- */
-export const METADATA_IDENTITY_BUDGET_MS = 2000;
-
-/**
- * Detector-tail budget (dexter plan todo 35): the launchpad detector
- * is OUT of the 400ms extras budget — it rides its OWN deadline (the
- * same `LAUNCHPAD_SLOW_LEG_TIMEOUT_MS` the detector's Pons SSR leg is
- * aborted by, default `DETECTOR_SLOW_LEG_TIMEOUT_MS_DEFAULT`). The
- * deadline only MATTERS when the detector runs long (slow legs after
- * fast-leg miss): a fast hit returns at its natural speed under EITHER
- * budget, so fast-path timing is unchanged. Venue/dev keep the 400ms
- * `SNAPSHOT_TAIL_EXTRA_TIMEOUT_MS` intact (honeypot rides its own
- * `honeypotTailMs` since the todo-71 follow-up — default 1500).
- */
-export const SNAPSHOT_TAIL_LAUNCHPAD_TIMEOUT_MS_DEFAULT =
-  DETECTOR_SLOW_LEG_TIMEOUT_MS_DEFAULT;
-
-/**
- * Bonding-curve fan-out budget (`rick-compact-card` §10.16): the
- * fan-out-only curve read (`getPumpCurve`) rides this own deadline —
- * the FAST path pays ZERO (it reuses the already-read curve-PDA view),
- * the fan-out pays at most this. Same env-read idiom as the
- * neighbouring budgets: non-finite/<=0/garbage resolves the default.
- */
-export const SNAPSHOT_PUMP_CURVE_TIMEOUT_MS =
-  Number(process.env['SNAPSHOT_PUMP_CURVE_TIMEOUT_MS'] ?? 1500) || 1500;
 
 /**
  * Replay freshness bound for the PERSISTED bonding curve (`rick-compact-
@@ -207,59 +151,6 @@ export { SNAPSHOT_BONDING_CURVE_REPLAY_MAX_AGE_MS };
 // share ONE definition (the registry cannot import this service —
 // cycle). Re-exported here so existing spec imports keep working.
 export { snapshotBreakerKey };
-
-/**
- * Chunked parallel runner (todo 29: no p-limit-style helper exists in
- * this app — verified by grep, so this 10-line local IS the helper).
- * Runs at most `concurrency` tasks at once, preserves order, never
- * throws when the tasks themselves never throw (each tail task is
- * catch-all by construction).
- */
-export async function runTailCapped<T>(
-  tasks: ReadonlyArray<() => Promise<T>>,
-  concurrency: number,
-): Promise<Array<T>> {
-  const results = new Array<T>(tasks.length);
-  const cap = Math.max(1, Math.min(concurrency, tasks.length));
-  for (let start = 0; start < tasks.length; start += cap) {
-    const chunk = tasks.slice(start, start + cap);
-    const settled = await Promise.allSettled(chunk.map((task) => task()));
-    for (let i = 0; i < chunk.length; i += 1) {
-      const outcome = settled[i];
-      if (outcome.status === 'fulfilled') {
-        results[start + i] = outcome.value;
-      }
-    }
-  }
-  return results;
-}
-
-const TAIL_TIMEOUT = Symbol('tail-timeout');
-
-/**
- * Per-extra tail budget (todo 29): the extra resolves to its value or
- * to the timeout sentinel after `SNAPSHOT_TAIL_EXTRA_TIMEOUT_MS` — the
- * card NEVER waits on an extra. The abandoned work keeps its own
- * (longer) internal timeout and is catch-all, so no unhandled
- * rejection and no lingering await: the race already observed it.
- */
-function withTailBudget<T>(
-  work: Promise<T>,
-  ms: number = SNAPSHOT_TAIL_EXTRA_TIMEOUT_MS,
-): Promise<T | typeof TAIL_TIMEOUT> {
-  let timer: ReturnType<typeof setTimeout> | null = null;
-  const guard = new Promise<typeof TAIL_TIMEOUT>((resolve) => {
-    timer = setTimeout(() => resolve(TAIL_TIMEOUT), ms);
-    if (typeof timer.unref === 'function') {
-      timer.unref();
-    }
-  });
-  return Promise.race([work, guard]).finally(() => {
-    if (timer !== null) {
-      clearTimeout(timer);
-    }
-  });
-}
 
 /**
  * AddressSnapshotService (Tramo 3, P45; canonical home todo 12, P50;
@@ -291,54 +182,6 @@ export class AddressSnapshotService {
   private readonly staleMaxAgeMs: number = resolveStaleMaxAgeMs(
     process.env['SNAPSHOT_STALE_MAX_AGE_HOURS'],
   );
-
-  /**
-   * Launchpad-tail budget instance value (dexter plan todo 35 — same
-   * env as the detector slow leg, single source of truth). Read once
-   * at construction, like `staleMaxAgeMs` above.
-   */
-  private readonly launchpadTailMs: number = resolveDetectorSlowLegTimeoutMs(
-    process.env['LAUNCHPAD_SLOW_LEG_TIMEOUT_MS'],
-  );
-
-  /**
-   * Honeypot kill-switch (dexter plan todo 71): read ONCE at
-   * construction (same pattern as `athSeedEnabled`). OFF ⇒ no call AND
-   * no field (silence) — the leg is additive and fail-open, so
-   * ENABLED is the default; only an explicit false-ish token disables.
-   */
-  private readonly honeypotEnabled: boolean = resolveHoneypotEnabled(
-    process.env['SNAPSHOT_HONEYPOT_ENABLED'],
-  );
-  /**
-   * Honeypot-tail budget (todo 71 follow-up, `LAUNCHPAD_SLOW_LEG_TIMEOUT_MS`
-   * precedent): the GoPlus leg is OUT of the shared 400ms extras budget
-   * — its live RTT (~389-467ms) loses that race. Env
-   * `SNAPSHOT_HONEYPOT_TIMEOUT_MS`, default 1500. Read once at
-   * construction (same pattern as `launchpadTailMs`); venue/dev keep
-   * the shared 400ms byte-identical.
-   */
-  private readonly honeypotTailMs: number = resolveHoneypotTimeoutMs(
-    process.env['SNAPSHOT_HONEYPOT_TIMEOUT_MS'],
-  );
-  /**
-   * SIM-verdict kill-switch (`rick-compact-card` D1): read ONCE at
-   * construction (same pattern as `honeypotEnabled`). OFF ⇒ the
-   * reading's `sim` is nulled at the `resolveHoneypot` seam — taxes
-   * AND `lpLock` survive (only the third-party verdict is reversible
-   * without a deploy).
-   */
-  private readonly simVerdictEnabled: boolean = resolveSimVerdictEnabled(
-    process.env['SNAPSHOT_SIM_VERDICT_ENABLED'],
-  );
-  /**
-   * Bounded in-process negative memo (todo 71): DEFINITIVE absences
-   * ONLY (body `code: 2022` chain-unsupported, or `code: 1` with the
-   * address absent from `result`) suppress re-fires for 6h; the
-   * transient classes (network/timeout/5xx/broken envelope/odd codes)
-   * are NEVER remembered and retry next request. Resets on deploy.
-   */
-  private readonly honeypotNegativeMemo = new HoneypotNegativeMemo();
 
   /**
    * Fan-out race deadline (dexter plan todo 21c): the WHOLE fan-out
@@ -477,6 +320,9 @@ export class AddressSnapshotService {
     @Optional()
     @Inject(SnapshotOhlcvDerivationService)
     private readonly injectedOhlcvDerivation: SnapshotOhlcvDerivationService | null = null,
+    @Optional()
+    @Inject(SnapshotTailEnrichmentService)
+    private readonly injectedTailEnrichment: SnapshotTailEnrichmentService | null = null,
   ) {
     this.fdvAthService =
       this.injectedFdvAth ??
@@ -488,10 +334,22 @@ export class AddressSnapshotService {
         this.geckoterminal,
         this.birdeye,
       );
+    this.tailEnrichmentService =
+      this.injectedTailEnrichment ??
+      new SnapshotTailEnrichmentService(
+        this.launchpad,
+        this.dexscreener,
+        this.geckoterminal,
+        this.discoveryCache,
+        this.devHoldings,
+        this.goplus,
+        this.solanaReader,
+      );
   }
 
   private readonly fdvAthService: SnapshotFdvAthService;
   private readonly ohlcvDerivationService: SnapshotOhlcvDerivationService;
+  private readonly tailEnrichmentService: SnapshotTailEnrichmentService;
 
   /** In-flight half-open probe key (at most ONE globally — the single cheapest-fetcher probe). */
   private halfOpenProbeInFlight: string | null = null;
@@ -519,291 +377,6 @@ export class AddressSnapshotService {
       } catch {
         return null;
       }
-    }
-  }
-
-  private async resolveLaunchpad(
-    chain: string,
-    address: string,
-  ): Promise<LaunchpadInfo | null> {
-    if (this.launchpad === null || this.launchpad === undefined) return null;
-    try {
-      return await this.launchpad.detectLaunchpad(chain, address);
-    } catch {
-      return null;
-    }
-  }
-
-  /**
-   * Honeypot leg (dexter plan todo 71 + `rick-compact-card` D1/D3 —
-   * GoPlus taxes + SIM verdict + LP lock).
-   *
-   * Runs in the parallel tail as one more extra with its OWN budget
-   * (`honeypotTailMs`, default 1500 — the 4th extra on mapped-chain
-   * token scans queues in a second `runTailCapped` wave; concurrency
-   * stays 3, no new circuit-breaker). The dedicated deadline exists
-   * because the live GoPlus RTT (~389-467ms) loses the shared 400ms
-   * extras race (todo-71 follow-up; the `LAUNCHPAD_SLOW_LEG_TIMEOUT_MS`
-   * precedent).
-   *
-   * Result shape `{reading, lpLock, transient}` (NEVER null): `runExtra`
-   * catches inner throws SILENTLY (returns null, no note), so the
-   * transient signal must survive the race to the post-loop slot
-   * handling that writes the `tail:honeypot` note. Every exit is
-   * explicit:
-   *
-   * - `goplus` service absent -> all-null, not transient;
-   * - negative-memo hit (definitive absence remembered) -> all-null;
-   * - adapter throws (defensive — the real adapter never does) ->
-   *   `transient: true`;
-   * - `reading` (source answered, entry present): `reading`
-   *   `{buy, sell, sim}` + `lpLock` from the same envelope. The
-   *   SIM kill-switch (`simVerdictEnabled`, read once at construction)
-   *   applies HERE and nulls ONLY `sim` — taxes and `lpLock` survive.
-   *   The reading is emitted even when BOTH tax sides are `null`
-   *   ("probed, no data" — CAKE — is distinct from "no source").
-   * - `transient` verdict -> `transient: true`;
-   * - DEFINITIVE absence (body `code: 2022` chain-unsupported, or
-   *   `code: 1` with the address absent from `result`): memoized
-   *   (bounded 500, 6h) + no field, no note.
-   *
-   * A reading with `lpLock: null` is still a reading — it is never
-   * memoized (the memo only remembers definitive absences).
-   *
-   * The memo is checked BEFORE the call (a definitive absence costs
-   * zero network for 6h); only the classifier's definitive verdicts
-   * reach `remember` — the classification table lives in
-   * `snapshot/domain/snapshot-honeypot.ts`.
-   */
-  private async resolveHoneypot(
-    chainId: number,
-    key: string,
-    address: string,
-  ): Promise<{
-    readonly reading: HoneypotReading | null;
-    readonly lpLock: LpLockReading | null;
-    readonly transient: boolean;
-  }> {
-    const goplus = this.goplus;
-    if (goplus === null || goplus === undefined) {
-      return { reading: null, lpLock: null, transient: false };
-    }
-    const nowMs = Date.now();
-    if (this.honeypotNegativeMemo.has(key, nowMs)) {
-      return { reading: null, lpLock: null, transient: false };
-    }
-    let probe: HoneypotProbe;
-    try {
-      probe = await goplus.getTokenSecurity(chainId, address);
-    } catch {
-      // Defensive: the adapter itself NEVER throws (catch-all →
-      // transient) — a hand-mock might.
-      return { reading: null, lpLock: null, transient: true };
-    }
-    if (probe.kind === 'reading') {
-      return {
-        reading: this.simVerdictEnabled
-          ? probe.reading
-          : { ...probe.reading, sim: null },
-        lpLock: probe.lpLock,
-        transient: false,
-      };
-    }
-    if (probe.kind === 'transient') {
-      return { reading: null, lpLock: null, transient: true };
-    }
-    // Definitive absence — the ONLY memoized class (chain-unsupported
-    // 2022 / address absent from a success `result`).
-    this.honeypotNegativeMemo.remember(key, nowMs);
-    return { reading: null, lpLock: null, transient: false };
-  }
-
-  /**
-   * Metadata identity, LAST resort (dexter plan todo 39): when the
-   * merged quote names nothing AND the fast path pinned no source,
-   * read the Solana Metaplex metadata PDA once. Solana token-kind
-   * ONLY (no EVM metadata leg — EVM identity-less stays as-is);
-   * Token-2022 mints ride the same PDA derivation (program-agnostic
-   * — only extension-embedded names without a PDA are out of scope).
-   * Identity-ONLY: symbol/name fill from metadata, everything else
-   * (supply/holders/price) stays aggregator-owned. Own budget
-   * (`METADATA_IDENTITY_BUDGET_MS`), fail-open null; a timeout names
-   * itself in `providerErrors` like the tail legs do.
-   */
-  private async resolveMetadataIdentity(
-    chain: string,
-    kind: string,
-    address: string,
-    quote: SnapshotQuote,
-    providerErrors: Record<string, string>,
-  ): Promise<{
-    readonly symbol: string | null;
-    readonly name: string | null;
-  } | null> {
-    if (chain !== 'solana' || kind !== 'token') return null;
-    if (quote.symbol !== null || quote.name !== null) return null;
-    if (this.solanaReader === null || this.solanaReader === undefined) {
-      return null;
-    }
-    try {
-      const raced = await withTailBudget(
-        this.solanaReader.getTokenBasics(address),
-        METADATA_IDENTITY_BUDGET_MS,
-      );
-      if (raced === TAIL_TIMEOUT) {
-        providerErrors['metadata-identity'] =
-          `timeout (metadata-identity budget ${METADATA_IDENTITY_BUDGET_MS}ms) — degraded to null, fail-open`;
-        return null;
-      }
-      const meta = raced?.metadata ?? null;
-      if (meta === null) return null;
-      const symbol = meta.symbol !== '' ? meta.symbol : null;
-      const name = meta.name !== '' ? meta.name : null;
-      if (symbol === null && name === null) return null;
-      return { symbol, name };
-    } catch {
-      return null;
-    }
-  }
-
-  /**
-   * Strict per-chain venue (plan todo 18): the snapshot ALWAYS
-   * carries an explicit chain, so the venue resolves through the
-   * chain-scoped summary — never the cross-chain best pair. Chain
-   * with no pair (or no slug mapping) resolves `null`; the renderer
-   * already renders that as empty.
-   *
-   * Gecko fallback (plan todo 26): when DexScreener has no pair for
-   * the token (e.g. STAGEVEIL on robinhood), the GeckoTerminal pool
-   * carries the venue in `relationships.dex.data.id` (live:
-   * `pons-v2-dex`). The dex id passes through verbatim with empty
-   * labels — dexter's display table capitalizes unknown ids, so the
-   * card stays non-empty without a new table on either side.
-   *
-   * Pair creation (dexter plan todo 63 + `rick-compact-card` D1): the
-   * SAME `best` summary that names the venue (hit AND miss — the
-   * object is in hand on both) carries the best-pair `pairCreatedAt`
-   * raw ms; it rides out beside the venue and `buildSnapshot`
-   * converts it once to ISO. The Gecko fallback leg uses the pool
-   * ALREADY fetched here: `selectPoolQuote` exposes
-   * `poolCreatedAtMs` (GT `pool_created_at`), so the creation time
-   * costs ZERO extra calls — no second `getTokenPools`, no OHLC, no
-   * Birdeye. Caveat: the ms is the PICKED pool's creation time (pair
-   * age, not token deploy age).
-   *
-   * ATH-seed plumbing (dexter plan todo 68, todo-63 anatomy): the
-   * same summary also carries the best-pair address and OUR side
-   * (`pairAddress`/`pairSide`) — the one-shot ATH seed's Gecko pool id
-   * and `token=base|quote` series selector. ZERO extra calls: DSC's
-   * `pairAddress` IS the GT pool id (live-verified), and the side
-   * comes from the summary's own `baseToken`/`quoteToken` addresses
-   * (already side-checked by the discovery selection, todo 20). The
-   * Gecko fallback leg passes `pick.poolAddress` + `pick.side`
-   * verbatim. `null` anywhere -> the seed skips (0 calls).
-   */
-  private async resolveVenue(
-    chain: string,
-    address: string,
-  ): Promise<{
-    readonly venue: SnapshotVenue | null;
-    readonly pairCreatedAtMs: number | null;
-    readonly pairAddress: string | null;
-    readonly pairSide: 'base' | 'quote' | null;
-    /**
-     * Which leg produced the pick (§10.20.13 note): only the
-     * DexScreener leg withholds price/FDV/change on a quote-side pair,
-     * so only that leg earns the `dexscreener:side` note.
-     */
-    readonly source: 'dexscreener' | 'geckoterminal' | null;
-    /**
-     * Internal per-snapshot dedupe marker (never exposed on the wire):
-     * `'ok'` carries the exact `getTokenPools` answer so derivation
-     * skips a duplicate HTTP call; `'failed'` / `null` let derivation
-     * retry (preserving 429/timeout recovery).
-     */
-    readonly geckoPoolsAttempted:
-      | {
-          readonly status: 'ok';
-          readonly pools: ReadonlyArray<GeckoTerminalPoolResource> | null;
-        }
-      | { readonly status: 'failed' }
-      | null;
-  }> {
-    if (this.dexscreener !== null && this.dexscreener !== undefined) {
-      try {
-        // Discovery cache first (dexter plan todo 30b): tripwire-
-        // verified cached discovery, zero `token-pairs` calls on hit;
-        // direct strict discovery when the cache service is absent.
-        const best =
-          this.discoveryCache !== null && this.discoveryCache !== undefined
-            ? await this.discoveryCache.resolveDiscovery(chain, address)
-            : await this.dexscreener.getBestPairSummaryForChain(chain, address);
-        if (best !== null) {
-          return {
-            venue: toVenueOrNull({ dexId: best.dexId, labels: best.labels }),
-            pairCreatedAtMs: best.pairCreatedAt ?? null,
-            pairAddress: nonEmptyTrimmed(best.pairAddress),
-            pairSide: dexscreenerPoolSide(
-              best.baseToken?.address,
-              best.quoteToken?.address,
-              address,
-            ),
-            source: 'dexscreener',
-            geckoPoolsAttempted: null,
-          };
-        }
-      } catch {
-        // Fall through to the Gecko leg below (fail-open, never throws).
-      }
-    }
-    if (
-      this.geckoterminal === null ||
-      this.geckoterminal === undefined ||
-      !GECKO_SUPPORTED_CHAINS.includes(chain)
-    ) {
-      return {
-        venue: null,
-        pairCreatedAtMs: null,
-        pairAddress: null,
-        pairSide: null,
-        source: null,
-        geckoPoolsAttempted: null,
-      };
-    }
-    try {
-      const slug = GECKO_NETWORK_SLUGS[chain] ?? chain;
-      const pools = await this.geckoterminal.getTokenPools(slug, address);
-      const pick = selectPoolQuote(pools, address);
-      if (pick === null || pick.dexId === null) {
-        return {
-          venue: null,
-          pairCreatedAtMs: null,
-          pairAddress: null,
-          pairSide: null,
-          source: null,
-          geckoPoolsAttempted: { status: 'ok', pools },
-        };
-      }
-      // Gecko pool creation time (`rick-compact-card` D1): the pick
-      // already resolved above, so this is ZERO extra calls. `null`
-      // when GT omits `pool_created_at` (honest Age gap).
-      return {
-        venue: toVenueOrNull({ dexId: pick.dexId, labels: [] }),
-        pairCreatedAtMs: pick.poolCreatedAtMs ?? null,
-        pairAddress: nonEmptyTrimmed(pick.poolAddress),
-        pairSide: pick.side ?? null,
-        source: 'geckoterminal',
-        geckoPoolsAttempted: { status: 'ok', pools },
-      };
-    } catch {
-      return {
-        venue: null,
-        pairCreatedAtMs: null,
-        pairAddress: null,
-        pairSide: null,
-        source: null,
-        geckoPoolsAttempted: { status: 'failed' },
-      };
     }
   }
 
@@ -1042,7 +615,11 @@ export class AddressSnapshotService {
     // so no unhandled rejection is possible; on a FAST-PATH serve it is
     // simply never awaited — it settles on its own inside the
     // already-running background fan-out.
-    const curveP = this.startPumpCurve(knownId, kind, inputValue);
+    const curveP = this.tailEnrichmentService.startPumpCurve(
+      knownId,
+      kind,
+      inputValue,
+    );
     const fastStartedAt = performance.now();
     const fast =
       this.fastPath === null
@@ -1112,9 +689,8 @@ export class AddressSnapshotService {
     // Fan-out curve resolution (`rick-compact-card` §10.16): awaited
     // ONLY on this branch. `TAIL_TIMEOUT` / a rejected or null read
     // both degrade to `null` (fail-open — the card always serves).
-    const fanoutCurve = this.toBondingCurveInfo(
-      curveP === null ? null : await curveP,
-    );
+    const fanoutCurve =
+      await this.tailEnrichmentService.resolvePumpCurve(curveP);
     const built = await this.buildSnapshot({
       knownId,
       inputValue,
@@ -1263,48 +839,6 @@ export class AddressSnapshotService {
           this.halfOpenProbeInFlight = null;
         }
       });
-  }
-
-  /**
-   * Start the pump.fun bonding-curve read (`rick-compact-card` §10.16,
-   * extracted for the SWR background refresh — replay follow-up
-   * 2026-10-30). Gate: Solana + `kind=token` + the reader actually
-   * exposes `getPumpCurve` (optional-method guard keeps hand-built
-   * stubs compiling and costs former stubs ZERO calls). Rides
-   * `SNAPSHOT_PUMP_CURVE_TIMEOUT_MS` through the shared tail budget;
-   * rejects collapse to `null` inside the promise itself, so no caller
-   * ever observes a rejection and no unhandled-rejection class exists.
-   * Returns `null` when the leg is not applicable (nothing to await).
-   */
-  private startPumpCurve(
-    knownId: string,
-    kind: string,
-    inputValue: string,
-  ): Promise<BondingCurveReading | null | typeof TAIL_TIMEOUT> | null {
-    if (
-      knownId !== 'solana' ||
-      kind !== 'token' ||
-      typeof this.solanaReader?.getPumpCurve !== 'function'
-    ) {
-      return null;
-    }
-    return withTailBudget(
-      this.solanaReader.getPumpCurve(inputValue).catch(() => null),
-      SNAPSHOT_PUMP_CURVE_TIMEOUT_MS,
-    );
-  }
-
-  /**
-   * Map a curve read onto the five-field wire object (`rick-compact-
-   * card` §10.16). The timeout sentinel, a null read and the
-   * not-applicable marker all resolve `null` (fail-open); a decoded
-   * reading becomes the literal dexter mirror. `poolAddress` stays
-   * reader-internal — the wire never carries it (pinned).
-   */
-  private toBondingCurveInfo(
-    raw: BondingCurveReading | null | typeof TAIL_TIMEOUT,
-  ): BondingCurveInfo | null {
-    return toBondingCurveInfo(raw === TAIL_TIMEOUT ? null : raw);
   }
 
   /**
@@ -1554,7 +1088,11 @@ export class AddressSnapshotService {
     // serve uses (started BEFORE the fan-out so both run concurrently),
     // so the persisted value follows graduation within one refresh
     // cycle instead of hardcoding `null`.
-    const curveP = this.startPumpCurve(knownId, kind, inputValue);
+    const curveP = this.tailEnrichmentService.startPumpCurve(
+      knownId,
+      kind,
+      inputValue,
+    );
     const outcome = await this.startFanout(
       knownId,
       inputValue,
@@ -1575,9 +1113,7 @@ export class AddressSnapshotService {
       launchpad: { resolved: false, value: null },
       // Recomputed curve (NOT `null`): this row is what SWR-now /
       // stale replays read back inside the replay freshness bound.
-      bondingCurve: this.toBondingCurveInfo(
-        curveP === null ? null : await curveP,
-      ),
+      bondingCurve: await this.tailEnrichmentService.resolvePumpCurve(curveP),
       venue: {
         resolved: false,
         value: null,
@@ -1776,256 +1312,32 @@ export class AddressSnapshotService {
   }): Promise<{ readonly snapshot: AddressSnapshot; readonly tailMs: number }> {
     const { knownId, inputValue, cacheKey, kind, id, supporting, outcome } =
       args;
-    const tailStartedAt = performance.now();
-    // Parallel tail (todo 29, deadline splits todo 35 + todo-71
-    // follow-up): venue/dev race under the shared 400ms budget,
-    // degrade-to-null — while launchpad (the detector) rides its OWN
-    // `launchpadTailMs` deadline and honeypot its OWN `honeypotTailMs`
-    // (default 1500; the GoPlus RTT loses the 400ms race) above.
-    // Max SNAPSHOT_TAIL_CONCURRENCY in flight. Pre-resolved legs
-    // (fast-path serve) cost zero tasks. fdvAth stays SEQUENTIAL
-    // below: it is an indexed history read (no outbound, microseconds), and the read-before-save order
-    // is the cold-start correctness rule (todo 16) — parallelizing it
-    // would buy nothing and risk the ordering. The todo-68 one-shot
-    // ATH seed rides the SAME sequential seam (marker read -> bounded
-    // day fetch -> saveSeeded -> re-read), never the parallel tail.
-    const tailNotes: Record<string, string> = {};
-    const runExtra = async <T>(
-      name: 'launchpad' | 'venue' | 'dev' | 'honeypot',
-      work: Promise<T | null>,
-      budgetMs: number = SNAPSHOT_TAIL_EXTRA_TIMEOUT_MS,
-    ): Promise<T | null> => {
-      try {
-        const raced = await withTailBudget(work, budgetMs);
-        if (raced === TAIL_TIMEOUT) {
-          // Every named budget prints its REAL value (venue/dev: the
-          // shared 400ms default, byte-identical); launchpad names its
-          // OWN detector budget (todo 35) and honeypot its own
-          // `SNAPSHOT_HONEYPOT_TIMEOUT_MS` (`tail:honeypot`, todo-71
-          // follow-up).
-          tailNotes[`tail:${name}`] =
-            name === 'launchpad'
-              ? `timeout (detector budget ${budgetMs}ms) — degraded to null, fail-open`
-              : `timeout (tail budget ${budgetMs}ms) — degraded to null, fail-open`;
-          return null;
-        }
-        return raced;
-      } catch {
-        return null;
-      }
-    };
-    const tailTasks: Array<() => Promise<unknown>> = [];
-    const tailSlots: Array<'launchpad' | 'venue' | 'dev' | 'honeypot'> = [];
-    if (!args.launchpad.resolved) {
-      tailSlots.push('launchpad');
-      tailTasks.push(() =>
-        runExtra(
-          'launchpad',
-          this.resolveLaunchpad(knownId, inputValue),
-          this.launchpadTailMs,
-        ),
-      );
-    }
-    if (!args.venue.resolved) {
-      tailSlots.push('venue');
-      tailTasks.push(() =>
-        runExtra('venue', this.resolveVenue(knownId, inputValue)),
-      );
-    }
-    const wantDev =
-      kind === 'token' &&
-      this.devHoldings !== null &&
-      this.devHoldings !== undefined &&
-      !args.skipDevHoldings;
-    if (wantDev) {
-      tailSlots.push('dev');
-      tailTasks.push(async () => {
-        try {
-          return await runExtra(
-            'dev',
-            this.devHoldings?.resolve(knownId, inputValue) ??
-              Promise.resolve(null),
-          );
-        } catch {
-          return null;
-        }
-      });
-    }
-    // Honeypot (dexter plan todo 71, GoPlus Fase 1): chain gate FIRST —
-    // only ethereum/bsc/base have a GoPlus id; every other chain
-    // (solana/robinhood/arbitrum/polygon/…) stays SILENT: no call, no
-    // field, no note. Then kind + fast-path + kill-switch + service
-    // gates. Appended AFTER dev (slot order pinned): on a mapped-chain
-    // token scan this is the 4th extra, so `runTailCapped` queues it in
-    // a second wave at the SAME concurrency 3 (accepted per plan — no
-    // new circuit-breaker, no concurrency increase). Its wait rides the
-    // dedicated `honeypotTailMs` (default 1500, out of the shared 400ms
-    // extras budget — todo-71 follow-up). Chain id computed
-    // ONCE here for the task closure (and reused by the fast-path note
-    // below).
-    const goplusChain = goplusChainId(knownId);
-    const wantHoneypot =
-      kind === 'token' &&
-      !args.skipHoneypot &&
-      this.honeypotEnabled &&
-      this.goplus !== null &&
-      this.goplus !== undefined &&
-      goplusChain !== null;
-    if (wantHoneypot && goplusChain !== null) {
-      tailSlots.push('honeypot');
-      tailTasks.push(() =>
-        runExtra(
-          'honeypot',
-          this.resolveHoneypot(goplusChain, id.key, inputValue),
-          this.honeypotTailMs,
-        ),
-      );
-    }
-    const tailValues = await runTailCapped(
-      tailTasks,
-      SNAPSHOT_TAIL_CONCURRENCY,
-    );
-    let launchpad = args.launchpad.resolved ? args.launchpad.value : null;
-    let venue = args.venue.resolved ? args.venue.value : null;
-    // Pair-creation ms (todo 63): fast-path handoff first; the venue
-    // tail below overwrites it on the fanout path (resolved:false).
-    let pairCreatedAtMs: number | null = args.venue.pairCreatedAt;
-    // ATH-seed plumbing (todo 68): same handoff rule as above.
-    let pairAddress: string | null = args.venue.pairAddress;
-    let pairSide: 'base' | 'quote' | null = args.venue.pairSide;
-    // Which leg named the pair (§10.20.13 note): only the DexScreener
-    // leg withholds market fields on a quote-side pick.
-    let venueSource: 'dexscreener' | 'geckoterminal' | null = null;
-    let geckoPoolsAttempted:
-      | {
-          readonly status: 'ok';
-          readonly pools: ReadonlyArray<GeckoTerminalPoolResource> | null;
-        }
-      | { readonly status: 'failed' }
-      | null = null;
-    let devWallets: AddressSnapshot['devWallets'] = null;
-    let devPctSupply: number | null = null;
-    const devErrors: Record<string, string> = {};
-    // Honeypot slot (todo 71): absent when the task never ran (chain
-    // gate/kill-switch/fast-path skip) — distinct from a definitive
-    // absence (memoized, also absent by design).
-    let honeypot: HoneypotReading | null = null;
-    // LP lock/burn slot (`rick-compact-card` D3): the reading travels
-    // BESIDE `honeypot` (the dexter wire shape stays `{buy,sell,sim}`)
-    // and is merged null-only into the quote below.
-    let lpLock: LpLockReading | null = null;
-    let honeypotTransient = false;
-    for (let i = 0; i < tailSlots.length; i += 1) {
-      const slot = tailSlots[i];
-      const value = tailValues[i];
-      if (slot === 'launchpad') {
-        launchpad = (value as LaunchpadInfo | null) ?? null;
-      } else if (slot === 'venue') {
-        const resolved = value as {
-          readonly venue: SnapshotVenue | null;
-          readonly pairCreatedAtMs: number | null;
-          readonly pairAddress: string | null;
-          readonly pairSide: 'base' | 'quote' | null;
-          readonly source: 'dexscreener' | 'geckoterminal' | null;
-          readonly geckoPoolsAttempted:
-            | {
-                readonly status: 'ok';
-                readonly pools: ReadonlyArray<GeckoTerminalPoolResource> | null;
-              }
-            | { readonly status: 'failed' }
-            | null;
-        } | null;
-        venue = resolved?.venue ?? null;
-        pairCreatedAtMs = resolved?.pairCreatedAtMs ?? null;
-        pairAddress = resolved?.pairAddress ?? null;
-        pairSide = resolved?.pairSide ?? null;
-        venueSource = resolved?.source ?? null;
-        geckoPoolsAttempted = resolved?.geckoPoolsAttempted ?? null;
-      } else if (slot === 'honeypot') {
-        // `null` here is either a runExtra timeout (note already set
-        // to the tail-budget text) or an inner catch — the transient
-        // flag only survives on a real transient verdict.
-        const probe = value as {
-          readonly reading: HoneypotReading | null;
-          readonly lpLock: LpLockReading | null;
-          readonly transient: boolean;
-        } | null;
-        honeypot = probe?.reading ?? null;
-        lpLock = probe?.lpLock ?? null;
-        honeypotTransient = probe?.transient === true;
-      } else if (value !== null && value !== undefined) {
-        const dev = value as {
-          readonly devWallets?: AddressSnapshot['devWallets'];
-          readonly devPctSupply?: number | null;
-          readonly providerErrors?: Record<string, string>;
-        };
-        devWallets = dev.devWallets ?? null;
-        devPctSupply = dev.devPctSupply ?? null;
-        for (const [k, v] of Object.entries(dev.providerErrors ?? {})) {
-          devErrors[`dev:${k}`] = v;
-        }
-      }
-    }
-    // GeckoTerminal launchpad hint (plan todo 72): LAST resort, applied
-    // AFTER the tail loop so a detector positive always wins. The hint
-    // is a token `/info` category id, never an origin proof — the
-    // allowlist plus the chain/kind gates live HERE (the fetcher passes
-    // the raw id verbatim). No suffix derivation, no venue id, no
-    // override of a detector positive; `launchpadInfo` re-validates the
-    // id, so a stale allowlist entry fails open to null.
-    if (
-      launchpad === null &&
-      knownId === 'solana' &&
-      kind === 'token' &&
-      typeof outcome.quote.geckoLaunchpadHint === 'string' &&
-      GECKO_HINT_LAUNCHPADS.has(outcome.quote.geckoLaunchpadHint)
-    ) {
-      launchpad = launchpadInfo(
-        outcome.quote.geckoLaunchpadHint,
-        knownId,
-        inputValue,
-      );
-      this.logger.log(
-        `launchpad:hint source=gecko hint=${outcome.quote.geckoLaunchpadHint} applied=true`,
-      );
-    } else if (
-      typeof outcome.quote.geckoLaunchpadHint === 'string' &&
-      outcome.quote.geckoLaunchpadHint !== ''
-    ) {
-      // T6 diagnosis: an ignored hint must be as visible as an applied
-      // one — otherwise "detector said null but the card says pump-fun"
-      // cannot be attributed from the log alone.
-      const reason =
-        launchpad !== null
-          ? 'detector-positive'
-          : knownId !== 'solana'
-            ? 'chain-gated'
-            : kind !== 'token'
-              ? 'kind-gated'
-              : 'not-allowlisted';
-      this.logger.log(
-        `launchpad:hint source=gecko hint=${outcome.quote.geckoLaunchpadHint} applied=false reason=${reason}`,
-      );
-    }
-    // Transient honeypot failure: name it under the SAME `tail:honeypot`
-    // key the timeout uses (`degraded: true` either way), but ONLY when
-    // the timeout note did not already claim that key — the source
-    // failure text is distinct ("retries next request") and never
-    // memoized.
-    if (honeypotTransient && tailNotes['tail:honeypot'] === undefined) {
-      tailNotes['tail:honeypot'] = HONEYPOT_TRANSIENT_NOTE;
-    }
-    // Quote-side pair note (`rick-compact-card` §10.20.13): the
-    // base-side preference could not find a pair holding our mint on
-    // the BASE side, so the DexScreener leg withheld its price/FDV/
-    // change (they describe the pool's BASE token). Say it out loud —
-    // the card may still carry those numbers from another provider,
-    // but never as a DexScreener claim.
-    if (venueSource === 'dexscreener' && pairSide === 'quote') {
-      tailNotes['dexscreener:side'] =
-        'best DexScreener pair quotes the requested mint — DSC price/FDV/change withheld (no base-side pair)';
-    }
-    const tailMs = Math.round(performance.now() - tailStartedAt);
+    const tail = await this.tailEnrichmentService.resolveTailExtras({
+      chain: knownId,
+      address: inputValue,
+      kind,
+      idKey: id.key,
+      launchpad: args.launchpad,
+      venue: args.venue,
+      skipDevHoldings: args.skipDevHoldings,
+      skipHoneypot: args.skipHoneypot,
+      geckoLaunchpadHint: outcome.quote.geckoLaunchpadHint,
+    });
+    let { venue } = tail;
+    const {
+      launchpad,
+      pairCreatedAtMs,
+      pairAddress,
+      pairSide,
+      geckoPoolsAttempted,
+      devWallets,
+      devPctSupply,
+      devErrors,
+      honeypot,
+      lpLock,
+      tailNotes,
+      tailMs,
+    } = tail;
     // OHLC-derived change (dexter plan todo 33): runs AFTER the tail,
     // outside the 400ms tail budget (pool discovery + one OHLC call
     // need seconds on throttled tiers — capping it would degrade the
@@ -2167,26 +1479,14 @@ export class AddressSnapshotService {
         }
       }
     }
-    const fastPathSkipNotes: Array<{ key: string; value: string }> = [];
-    if (args.skipDevHoldings && kind === 'token') {
-      fastPathSkipNotes.push({
-        key: 'dev:fast-path',
-        value: 'skipped (fast-path budget)',
-      });
-    }
-    if (
-      args.skipHoneypot &&
-      kind === 'token' &&
-      this.honeypotEnabled &&
-      this.goplus !== null &&
-      this.goplus !== undefined &&
-      goplusChain !== null
-    ) {
-      fastPathSkipNotes.push({
-        key: 'honeypot:fast-path',
-        value: 'skipped (fast-path budget)',
-      });
-    }
+    const fastPathSkipNotes = this.tailEnrichmentService.buildFastPathSkipNotes(
+      {
+        chain: knownId,
+        kind,
+        skipDevHoldings: args.skipDevHoldings,
+        skipHoneypot: args.skipHoneypot,
+      },
+    );
     const providerErrors = assembleProviderErrors({
       outcomeErrors: outcome.errors,
       breakerSkipped: args.breakerSkipped,
@@ -2293,7 +1593,7 @@ export class AddressSnapshotService {
       outcome.quote.identityProvenance !== null &&
       outcome.quote.identityProvenance !== undefined
         ? null
-        : await this.resolveMetadataIdentity(
+        : await this.tailEnrichmentService.resolveMetadataIdentity(
             knownId,
             kind,
             inputValue,
