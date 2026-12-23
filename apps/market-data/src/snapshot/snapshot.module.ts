@@ -45,6 +45,7 @@ import { PendingAgingService } from './application/pending-aging.service';
 import { SnapshotFdvAthService } from './application/snapshot-fdv-ath.service';
 import { SnapshotOhlcvDerivationService } from './application/snapshot-ohlcv-derivation.service';
 import { SnapshotTailEnrichmentService } from './application/snapshot-tail-enrichment.service';
+import { SnapshotFanoutPipelineService } from './application/snapshot-fanout-pipeline.service';
 /**
  * SnapshotModule (Tramo 3, todo 12, P50; market-data restructure:
  * aggregation moved to AggregatorsModule — this module owns history
@@ -94,6 +95,7 @@ import { SnapshotTailEnrichmentService } from './application/snapshot-tail-enric
     SnapshotFdvAthService,
     SnapshotOhlcvDerivationService,
     SnapshotTailEnrichmentService,
+    SnapshotFanoutPipelineService,
     SnapshotHistoryJanitorService,
     SnapshotHistoryRepository,
     SnapshotNullMetricsService,

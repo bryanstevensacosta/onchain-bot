@@ -201,11 +201,16 @@ describe('free-scale integration (plan todo 41: singleflight + governor + degrad
 
   it('reads the governor at exactly ONE point (getSnapshot pre-fan-out; edges check nothing)', () => {
     const src = join(__dirname, '..', '..');
+    const pipeline = readFileSync(
+      join(src, 'snapshot/application/snapshot-fanout-pipeline.service.ts'),
+      'utf8',
+    );
     const service = readFileSync(
       join(src, 'snapshot/application/address-snapshot.service.ts'),
       'utf8',
     );
-    expect(service.match(/this\.governor\.evaluate\(/g) ?? []).toHaveLength(1);
+    expect(pipeline.match(/this\.governor\.evaluate\(/g) ?? []).toHaveLength(1);
+    expect(service.match(/this\.governor\.evaluate\(/g) ?? []).toHaveLength(0);
     for (const edge of [
       'gateway/infrastructure/http/market-data-snapshot.controller.ts',
       'gateway/infrastructure/http/addresses.controller.ts',

@@ -9,7 +9,6 @@ import { ChainCatalogPort } from 'chain/application/ports/chain-catalog.port';
 import { ProviderRegistryService } from 'provider/application/provider-registry.service';
 import { CacheService } from 'cache/application/cache.service';
 import { RateLimiterPort } from 'rate-limiter/domain/rate-limiter.port';
-import { resolveProviderOutboundBudget } from 'rate-limiter/domain/provider-outbound-limits';
 import { AddressIdVo } from 'address/domain/address-id.vo';
 import { AddressKindDetectorService } from 'address/application/address-kind-detector.service';
 import {
@@ -19,9 +18,7 @@ import {
 } from '../domain/snapshot.types';
 import {
   SNAPSHOT_CACHE_TTL_SECONDS,
-  SNAPSHOT_PROVIDER_TIMEOUT_MS,
   SNAPSHOT_QUOTE_PROVIDERS,
-  SNAPSHOT_QUOTE_FIELDS,
   emptySnapshotQuote,
   resolveStaleMaxAgeMs,
   type QuoteFetcher,
@@ -64,6 +61,7 @@ export {
 import { SnapshotHistoryRepository } from '../infrastructure/snapshot-history.repository';
 import { SnapshotFdvAthService } from './snapshot-fdv-ath.service';
 import { SnapshotOhlcvDerivationService } from './snapshot-ohlcv-derivation.service';
+import { SnapshotFanoutPipelineService } from './snapshot-fanout-pipeline.service';
 import {
   GECKO_HINT_LAUNCHPADS,
   METADATA_IDENTITY_BUDGET_MS,
@@ -87,8 +85,6 @@ import {
   deriveSnapshotNullReason,
   SnapshotNullMetricsService,
 } from './snapshot-null-metrics.service';
-import { applyOutboundRateLimit } from 'provider/infrastructure/quote-fetchers/rate-limited-fetchers';
-import { applySingleRetryFetchers } from 'provider/infrastructure/quote-fetchers/fetcher-retry';
 import { DevHoldingsPort } from '../../holders/domain/holdings.port';
 import { AssetResolverService } from 'asset-registry/application/asset-resolver.service';
 import { CircuitBreakerService } from 'shared/infrastructure/rate-limiter/application/circuit-breaker.service';
@@ -97,19 +93,11 @@ import {
   DIRECT_FAST_PATH_DEADLINE_MS,
   DirectFastPathService,
 } from './direct-fast-path.service';
-import {
-  selectPreferredQuote,
-  TOLERANCE_DEFAULT_BPS,
-} from 'provider/infrastructure/onchain/evm-tolerance';
 import { DiscoveryCacheService } from './discovery-cache.service';
 import { OnchainSolanaReaderService } from 'provider/infrastructure/onchain/onchain-solana.reader';
 import { GoplusService } from 'provider/infrastructure/goplus';
 import { SingleflightService } from './singleflight.service';
-import {
-  QuotaGovernorService,
-  quotaGovernorTierOf,
-  type QuotaGovernorTier,
-} from './quota-governor.service';
+import { QuotaGovernorService } from './quota-governor.service';
 import {
   isStaleTrioValid,
   isTailDegraded,
@@ -118,7 +106,6 @@ import {
   agingEscalationNote,
   hasSnapshotIdentity,
   isIdentitylessTokenShell,
-  resolveFanoutDeadlineMs,
   SNAPSHOT_SWR_MIN_AGE_MS,
   swrNowNote,
 } from '../domain/snapshot-latency';
@@ -181,18 +168,6 @@ export class AddressSnapshotService {
    */
   private readonly staleMaxAgeMs: number = resolveStaleMaxAgeMs(
     process.env['SNAPSHOT_STALE_MAX_AGE_HOURS'],
-  );
-
-  /**
-   * Fan-out race deadline (dexter plan todo 21c): the WHOLE fan-out
-   * stops being awaited here — unfinished fetchers are abandoned as
-   * fail-open rejected records, so a straggler never blocks the
-   * serve. Read once at construction (`staleMaxAgeMs` pattern), env
-   * `SNAPSHOT_FANOUT_DEADLINE_MS` (default 4000). The per-fetcher
-   * timeout (8s) still bounds each call; this bounds the whole run.
-   */
-  private readonly fanoutDeadlineMs: number = resolveFanoutDeadlineMs(
-    process.env['SNAPSHOT_FANOUT_DEADLINE_MS'],
   );
 
   /**
@@ -323,6 +298,9 @@ export class AddressSnapshotService {
     @Optional()
     @Inject(SnapshotTailEnrichmentService)
     private readonly injectedTailEnrichment: SnapshotTailEnrichmentService | null = null,
+    @Optional()
+    @Inject(SnapshotFanoutPipelineService)
+    private readonly injectedFanoutPipeline: SnapshotFanoutPipelineService | null = null,
   ) {
     this.fdvAthService =
       this.injectedFdvAth ??
@@ -345,14 +323,23 @@ export class AddressSnapshotService {
         this.goplus,
         this.solanaReader,
       );
+    this.fanoutPipelineService =
+      this.injectedFanoutPipeline ??
+      new SnapshotFanoutPipelineService(
+        this.providers,
+        this.aggregator,
+        this.fetchers,
+        this.outbound,
+        this.policy,
+        this.breaker,
+        this.governor,
+      );
   }
 
   private readonly fdvAthService: SnapshotFdvAthService;
   private readonly ohlcvDerivationService: SnapshotOhlcvDerivationService;
   private readonly tailEnrichmentService: SnapshotTailEnrichmentService;
-
-  /** In-flight half-open probe key (at most ONE globally — the single cheapest-fetcher probe). */
-  private halfOpenProbeInFlight: string | null = null;
+  private readonly fanoutPipelineService: SnapshotFanoutPipelineService;
 
   private async resolveAssetId(
     chain: string,
@@ -380,62 +367,8 @@ export class AddressSnapshotService {
     }
   }
 
-  /**
-   * Breaker gate (todo 29, fail-open skip-not-throw). Fetchers whose
-   * breaker is open are REMOVED from this snapshot's fan-out (the skip
-   * is named in `providerErrors` downstream — never silent, never a
-   * throw). Half-open admits a SINGLE probe: the first half-open
-   * fetcher in policy (cheapest-first) order goes through while a
-   * probe is in flight; the rest skip until it settles. Without an
-   * injected breaker this is the identity (zero behavior change, so
-   * all pre-breaker specs stay green untouched).
-   */
-  private applyBreakerGate(fetchers: ReadonlyArray<QuoteFetcher>): {
-    readonly admitted: ReadonlyArray<QuoteFetcher>;
-    readonly skipped: ReadonlyArray<string>;
-    readonly halfOpenKey: string | null;
-  } {
-    if (this.breaker === null || this.breaker === undefined) {
-      return { admitted: fetchers, skipped: [], halfOpenKey: null };
-    }
-    const admitted: Array<QuoteFetcher> = [];
-    const skipped: Array<string> = [];
-    let halfOpenKey: string | null = null;
-    const probeBusy = this.halfOpenProbeInFlight !== null;
-    for (const fetcher of fetchers) {
-      const key = snapshotBreakerKey(fetcher.name);
-      if (!this.breaker.canExecute(key)) {
-        skipped.push(fetcher.name);
-        continue;
-      }
-      if (this.breaker.getState(key) === 'half-open') {
-        if (probeBusy || halfOpenKey !== null) {
-          skipped.push(fetcher.name);
-          continue;
-        }
-        halfOpenKey = key;
-        this.halfOpenProbeInFlight = key;
-        this.logger.log(
-          `breaker half-open probe admitted (single cheapest): ${fetcher.name}`,
-        );
-      }
-      admitted.push(fetcher);
-    }
-    return { admitted, skipped, halfOpenKey };
-  }
-
-  /**
-   * Breaker state metric (todo 29): per-fetcher circuit state for the
-   * future `/metrics` exporter (mirrors `SnapshotNullMetricsService`
-   * — counts there, states here). Unknown fetchers read `closed`.
-   */
   public breakerStates(): Record<string, string> {
-    const states: Record<string, string> = {};
-    for (const provider of this.providers.listProviders()) {
-      states[provider.name] =
-        this.breaker?.getState(snapshotBreakerKey(provider.name)) ?? 'closed';
-    }
-    return states;
+    return this.fanoutPipelineService.breakerStates();
   }
 
   public async getSnapshot(
@@ -458,10 +391,9 @@ export class AddressSnapshotService {
     });
     const kindMs = Math.round(performance.now() - entryStartedAt);
     const id = AddressIdVo.from(known.id, input.value, kind);
-    const supporting = this.providers
-      .listProviders()
-      .filter((provider) => provider.supportsChains.includes(known.id))
-      .map((provider) => provider.name);
+    const supporting = this.fanoutPipelineService.listSupportingProviders(
+      known.id,
+    );
     // Normalization IS `AddressIdVo` for case-insensitive EVM addresses.
     // Solana Base58 addresses are case-sensitive: preserve raw trimmed case
     // in the short-TTL cache/singleflight key so a wrong-case `invalid`
@@ -590,7 +522,11 @@ export class AddressSnapshotService {
     // Pre-fan-out preparation (policy order -> governor -> outbound gate
     // -> breaker -> single retry) extracted for the background refresh
     // (todo 21a): both serve paths run the SAME gate chain.
-    const prepared = this.prepareFetcherChain(kind, knownId, inputValue);
+    const prepared = this.fanoutPipelineService.prepareFetcherChain(
+      kind,
+      knownId,
+      inputValue,
+    );
     // Direct fast-path FIRST (todo 22 wire-up): the fan-out starts
     // IMMEDIATELY (with the whole-run deadline, todo 21c) and the
     // on-chain readers race a HARD deadline against it. Sane direct
@@ -600,7 +536,7 @@ export class AddressSnapshotService {
     // values) awaits the already-running fan-out — the fallback path
     // below is byte-identical and pays ~zero direct penalty when the
     // miss is fast (instant-null coverage).
-    const fanoutP = this.startFanout(
+    const fanoutP = this.fanoutPipelineService.startFanout(
       knownId,
       inputValue,
       prepared.retried,
@@ -656,7 +592,7 @@ export class AddressSnapshotService {
         governor: prepared.governor,
         outcomeIsAggregate: false,
       });
-      this.observeGovernor(built.snapshot.providerErrors);
+      this.fanoutPipelineService.observeGovernor(built.snapshot.providerErrors);
       this.logger.log(
         formatFastPathAuditLine({
           chain: knownId,
@@ -675,7 +611,7 @@ export class AddressSnapshotService {
           totalMs: Math.round(performance.now() - startedAt),
         }),
       );
-      this.compareToleranceInBackground(
+      this.fanoutPipelineService.compareToleranceInBackground(
         fanoutP,
         knownId,
         inputValue,
@@ -715,7 +651,7 @@ export class AddressSnapshotService {
       governor: prepared.governor,
       outcomeIsAggregate: true,
     });
-    this.observeGovernor(built.snapshot.providerErrors);
+    this.fanoutPipelineService.observeGovernor(built.snapshot.providerErrors);
     this.logger.log(
       formatFanoutAuditLine({
         chain: knownId,
@@ -744,103 +680,6 @@ export class AddressSnapshotService {
    * live serve and the refresh run the SAME gate chain — body moved
    * verbatim from the pre-21 pipeline, no behavior change.
    */
-  private prepareFetcherChain(
-    kind: string,
-    knownId: string,
-    inputValue: string,
-  ): {
-    readonly retried: ReadonlyArray<QuoteFetcher>;
-    readonly breakerSkipped: ReadonlyArray<string>;
-    readonly breakerAdmitted: ReadonlyArray<string>;
-    readonly halfOpenKey: string | null;
-    readonly governor: {
-      readonly key: string;
-      readonly value: string;
-    } | null;
-    readonly shedCount: number;
-  } {
-    const active = (this.fetchers ?? []).filter((fetcher) =>
-      fetcher.supportsChains.includes(knownId),
-    );
-    // Aggregators policy order (market-data restructure): ordered
-    // provider list from context (kind, chain, fields, quota state,
-    // account credits). Empty quota/credits is the identity — the
-    // cascade order is byte-identical to the pre-policy pipeline.
-    const ordered =
-      this.policy === null
-        ? active
-        : this.policy.orderFetchers(active, {
-            kind,
-            chain: knownId,
-            address: inputValue,
-            fields: [...SNAPSHOT_QUOTE_FIELDS],
-            quota: {},
-            credits: {},
-          });
-    // Quota governor (dexter plan todo 41d): read BEFORE the fan-out,
-    // AFTER the cache check (HITs cost zero quota and never consult
-    // it). Every other call-site funnels through this method and
-    // checks NOTHING itself.
-    const governed = this.applyGovernorTierSkip(ordered);
-    const gated = applyOutboundRateLimit(
-      governed.admitted,
-      this.outbound,
-      (name: string) =>
-        resolveProviderOutboundBudget(this.providers.listProviders(), name),
-    );
-    // Single retry OUTSIDE the gate (dexter plan todo 19b2): each attempt
-    // runs the GATED fetch, so the retry burns from the SAME
-    // `outbound:<name>` bucket — worst case 2 x cost per miss per
-    // fetcher, never a phantom budget. Sibling 19b1 (stale floor)
-    // untouched: stale serves only when the fanned-out result is
-    // pending, retry or not.
-    // Breaker sits between the outbound wrap and the retry (todo 29:
-    // policy -> outbound-gate -> breaker-skip -> retry -> aggregate):
-    // a skipped fetcher never runs, so it burns neither retry delay
-    // nor outbound budget.
-    const breakerGate = this.applyBreakerGate(gated);
-    const retried = applySingleRetryFetchers(breakerGate.admitted);
-    return {
-      retried,
-      breakerSkipped: breakerGate.skipped,
-      breakerAdmitted: breakerGate.admitted.map((fetcher) => fetcher.name),
-      halfOpenKey: breakerGate.halfOpenKey,
-      governor: governed.note,
-      shedCount: governed.skipped.length,
-    };
-  }
-
-  /**
-   * Fan-out with the whole-run race deadline (dexter plan todo 21c):
-   * stragglers are abandoned at `SNAPSHOT_FANOUT_DEADLINE_MS` so they
-   * never block the serve. The `.finally` releases a half-open probe
-   * exactly as the pre-21 inline chain did (the aggregate itself
-   * never rejects).
-   */
-  private startFanout(
-    knownId: string,
-    inputValue: string,
-    retried: ReadonlyArray<QuoteFetcher>,
-    halfOpenKey: string | null,
-  ): Promise<AggregationOutcome> {
-    return this.aggregator
-      .aggregate(knownId, inputValue, retried, SNAPSHOT_PROVIDER_TIMEOUT_MS, {
-        deadlineMs: this.fanoutDeadlineMs,
-      })
-      .finally(() => {
-        // Half-open probe release: the probe is the FETCHER call, which
-        // is done when the aggregate settles (the aggregate itself never
-        // rejects — records inside). Release exactly our own key so a
-        // concurrent snapshot's probe is never stolen.
-        if (
-          halfOpenKey !== null &&
-          this.halfOpenProbeInFlight === halfOpenKey
-        ) {
-          this.halfOpenProbeInFlight = null;
-        }
-      });
-  }
-
   /**
    * Existence probe wrapper (dexter plan todo 21b). Service-level kind
    * gate: only `token` (a dead token ask) and `unknown` (identity-less
@@ -1082,7 +921,11 @@ export class AddressSnapshotService {
       await this.persistInvalid(invalid, cacheKey);
       return;
     }
-    const prepared = this.prepareFetcherChain(kind, knownId, inputValue);
+    const prepared = this.fanoutPipelineService.prepareFetcherChain(
+      kind,
+      knownId,
+      inputValue,
+    );
     // Bonding curve (`rick-compact-card` §10.16 replay follow-up): the
     // refresh COMPUTES the curve with the SAME helper + budget the live
     // serve uses (started BEFORE the fan-out so both run concurrently),
@@ -1093,7 +936,7 @@ export class AddressSnapshotService {
       kind,
       inputValue,
     );
-    const outcome = await this.startFanout(
+    const outcome = await this.fanoutPipelineService.startFanout(
       knownId,
       inputValue,
       prepared.retried,
@@ -1134,100 +977,6 @@ export class AddressSnapshotService {
    * Governor read (todo 41d): pressure evaluate + tier-skip at the
    * single pre-fan-out point. Absent governor admits all (identity).
    */
-  private applyGovernorTierSkip(ordered: ReadonlyArray<QuoteFetcher>): {
-    readonly admitted: ReadonlyArray<QuoteFetcher>;
-    readonly skipped: ReadonlyArray<string>;
-    readonly note: {
-      readonly key: string;
-      readonly value: string;
-    } | null;
-  } {
-    if (this.governor === null || this.governor === undefined) {
-      return { admitted: ordered, skipped: [], note: null };
-    }
-    const openBreakers = Object.values(this.breakerStates()).filter(
-      (state) => state !== 'closed',
-    ).length;
-    const { level, skipTiers } = this.governor.evaluate(openBreakers);
-    if (level === 0 || skipTiers.length === 0) {
-      return { admitted: ordered, skipped: [], note: null };
-    }
-    const shed = new Set<QuotaGovernorTier>(skipTiers);
-    const admitted = ordered.filter(
-      (fetcher) => !shed.has(quotaGovernorTierOf(fetcher.name)),
-    );
-    const skipped = ordered
-      .filter((fetcher) => shed.has(quotaGovernorTierOf(fetcher.name)))
-      .map((fetcher) => fetcher.name);
-    const tierNames = [...shed].sort().join('+');
-    this.logger.warn(
-      `governor shed Tier-${tierNames} (${skipped.join(',') || 'none'}) at pressure L${level} — fail-open (Tier-0 live)`,
-    );
-    return {
-      admitted,
-      skipped,
-      note: {
-        key: `governor:shed-tier-${tierNames}`,
-        value:
-          `skipped ${skipped.join(',') || 'none'} at pressure L${level} ` +
-          `(${openBreakers} breakers open) — Tier-0 live, fail-open`,
-      },
-    };
-  }
-
-  /** Governor observe (todo 41d): feed this snapshot's errors to the NEXT evaluations. */
-  private observeGovernor(
-    providerErrors: Readonly<Record<string, string>>,
-  ): void {
-    try {
-      this.governor?.observe(providerErrors);
-    } catch {
-      // Metric-only — never throws into the serve path.
-    }
-  }
-
-  /**
-   * Tolerance comparator, strictly log-only (todo 22 §4): awaits the
-   * already in-flight fan-out AFTER a fast serve and warns on
-   * direct-vs-aggregator divergence. Never writes history/cache/
-   * registry, never throws (floating promise with a catch — the
-   * render already returned).
-   */
-  private compareToleranceInBackground(
-    fanoutP: Promise<AggregationOutcome>,
-    chain: string,
-    address: string,
-    directQuote: Partial<SnapshotQuote>,
-  ): void {
-    void (async () => {
-      try {
-        const started = performance.now();
-        const outcome = await fanoutP;
-        const elapsedMs = Math.round(performance.now() - started);
-        const check = selectPreferredQuote(directQuote, outcome.quote);
-        if (check.diverged) {
-          this.logger.warn(
-            `direct-fast-path tolerance diverged ` +
-              `${check.divergeBps?.toFixed(1)}bps beyond ${TOLERANCE_DEFAULT_BPS}bps ` +
-              `(chain=${chain} address=${address} direct=${directQuote.priceUsd} ` +
-              `aggregator=${outcome.quote.priceUsd} bgFanoutMs=${elapsedMs})`,
-          );
-        } else {
-          // Info-level (not debug): this line IS the parity metric for
-          // the wire-up — exact direct-vs-aggregator pair per fast serve.
-          this.logger.log(
-            `direct-fast-path tolerance ok (chain=${chain} direct=${directQuote.priceUsd} ` +
-              `aggregator=${outcome.quote.priceUsd} bgFanoutMs=${elapsedMs})`,
-          );
-        }
-      } catch (err) {
-        this.logger.debug(
-          `direct-fast-path background fan-out failed: ${(err as Error).message}`,
-        );
-      }
-    })();
-  }
-
   /**
    * Snapshot tail: launchpad/venue/fdvAth/asset/dev/merge/persist/
    * cache (moved verbatim from `getSnapshot` for the fast-path seam;
@@ -1424,61 +1173,12 @@ export class AddressSnapshotService {
       pairCreatedAtMs: mergedPairCreatedAtMs,
       liveFdvUsd: quote.fdvUsd,
     });
-    const knownFetcherNames = new Set(
-      this.providers.listProviders().map((provider) => provider.name),
-    );
-    for (const source of sources) {
-      this.providers.recordSuccess(source, 0);
-      // Breaker observes TRANSPORT failures only (todo 29): a source
-      // that contributed is a success by definition. Unknown names
-      // (e.g. `onchain-direct` on the fast path) are not fetchers and
-      // never touch the breaker — same guard the registry applies via
-      // its descriptor map.
-      if (knownFetcherNames.has(source)) {
-        const key = snapshotBreakerKey(source);
-        const before = this.breaker?.getState(key);
-        this.breaker?.recordSuccess(key);
-        if (before !== undefined && before !== null && before !== 'closed') {
-          this.logger.log(`breaker closed: ${source}`);
-        }
-      }
-    }
-    // Failure recording is ONE path (dexter plan todo 19b3): the
-    // registry ticks its telemetry counters AND relays the transport
-    // failure to the shared breaker under the same `snapshotBreakerKey`
-    // this gate reads. `'no data'` stays the conservative blind spot
-    // and unknown names keep the registry's descriptor parity skip —
-    // both documented on `ProviderRegistryService.recordFailure`. The
-    // success side stays direct below (idle-success has no registry
-    // counterpart — documented asymmetry).
-    for (const name of Object.keys(outcome.errors)) {
-      if (!sources.includes(name)) {
-        this.providers.recordFailure(name, outcome.errors[name]);
-      }
-    }
-    // Idle-success (fanout path only): an admitted fetcher that ran
-    // clean but contributed NOTHING (another fetcher won every field)
-    // is transport-healthy — the half-open probe it carried PROVED the
-    // provider is back, so the breaker closes. Contribution-based
-    // success above would leave the breaker half-open forever when a
-    // recovered provider keeps losing the merge. (Registry keeps its
-    // pre-existing sources-only accounting — untouched.)
-    if (args.outcomeIsAggregate) {
-      for (const name of args.breakerAdmitted) {
-        if (!knownFetcherNames.has(name)) {
-          continue;
-        }
-        if (sources.includes(name) || name in outcome.errors) {
-          continue;
-        }
-        const key = snapshotBreakerKey(name);
-        const before = this.breaker?.getState(key);
-        this.breaker?.recordSuccess(key);
-        if (before !== undefined && before !== null && before !== 'closed') {
-          this.logger.log(`breaker closed: ${name}`);
-        }
-      }
-    }
+    this.fanoutPipelineService.recordProviderTelemetry({
+      sources,
+      outcomeErrors: outcome.errors,
+      breakerAdmitted: args.breakerAdmitted,
+      outcomeIsAggregate: args.outcomeIsAggregate,
+    });
     const fastPathSkipNotes = this.tailEnrichmentService.buildFastPathSkipNotes(
       {
         chain: knownId,
