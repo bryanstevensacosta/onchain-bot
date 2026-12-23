@@ -28,11 +28,24 @@ import {
   type SnapshotQuote,
 } from '../domain/snapshot-quote.types';
 import {
-  buildServeAsOf,
-  formatServeAsOf,
+  formatExistenceGateAuditLine,
+  formatFanoutAuditLine,
+  formatFastPathAuditLine,
+  formatSwrNowAuditLine,
   newServeRequestId,
   sanitizeAuditValue,
 } from '../domain/snapshot-serve-audit';
+import {
+  applyMetadataIdentity,
+  assembleProviderErrors,
+  buildInvalidSnapshotCard,
+  buildLiveSnapshotCard,
+  buildReplayedSnapshotCard,
+  clampFdvAth,
+  mergeVenueAndPairCreatedAt,
+  sealSnapshotQuote,
+  toBondingCurveInfo,
+} from '../domain/snapshot-card.builder';
 import { SnapshotAggregatorService } from 'aggregators/application/snapshot-aggregator.service';
 import type { AggregationOutcome } from 'aggregators/application/snapshot-aggregator.service';
 import { AggregationPolicyPort } from 'aggregators/domain/aggregation-policy.port';
@@ -54,11 +67,14 @@ import {
   GECKO_SUPPORTED_CHAINS,
 } from 'provider/infrastructure/quote-fetchers/provider-quote.fetchers';
 import { selectPoolQuote } from 'provider/infrastructure/geckoterminal';
-import { toVenueOrNull, type SnapshotVenue } from '../domain/snapshot-venue';
 import {
-  applyVenueMarketFields,
-  type VenueMarketReading,
-} from '../domain/snapshot-venue-market';
+  dexscreenerPoolSide,
+  nonEmptyTrimmed,
+  toIsoPairCreatedAt,
+  toVenueOrNull,
+  type SnapshotVenue,
+} from '../domain/snapshot-venue';
+export { dexscreenerPoolSide, nonEmptyTrimmed, toIsoPairCreatedAt };
 import { RetryableProviderError } from 'provider/domain/retryable-provider.error';
 import { launchpadInfo } from 'launchpad/domain/launchpad-table';
 import {
@@ -82,10 +98,6 @@ import {
   resolveAthSeedEnabled,
   SNAPSHOT_ATH_SEED_TIMEOUT_MS,
 } from '../domain/snapshot-ath-seed';
-import {
-  applyComputedFdv,
-  computedFdvEpsilonBound,
-} from '../domain/snapshot-computed-fdv';
 import { SnapshotHistoryRepository } from '../infrastructure/snapshot-history.repository';
 import {
   deriveSnapshotNullReason,
@@ -145,65 +157,9 @@ import {
 import { PendingAgingService } from './pending-aging.service';
 import type { SnapshotHistoryRow } from '../infrastructure/snapshot-history.repository';
 import type { SnapshotFdvAth } from '../domain/snapshot-fdv-ath';
-import {
-  curveForReplay,
-  SNAPSHOT_BONDING_CURVE_REPLAY_MAX_AGE_MS,
-} from '../domain/snapshot-bonding-curve-replay';
-import {
-  extrasForReplay,
-  SNAPSHOT_EXTRAS_REPLAY_MAX_AGE_MS,
-} from '../domain/snapshot-extras-replay';
-
-/** Log helper: nullable ms renders as `n/a` (never crashes the line). */
-const roundMs = (ms: number | null): string =>
-  ms === null ? 'n/a' : String(Math.round(ms));
-
-/**
- * Raw epoch ms → ISO for `AddressSnapshot.pairCreatedAt` (dexter
- * plan todo 63). Single conversion seam: the tail (`resolveVenue`,
- * hit and miss) and the fast-path handoff both carry RAW ms; this
- * helper is the only ms→ISO step. Guards: a non-number (absent on
- * legacy hand-mocks/summaries), non-finite or `<= 0` value resolves
- * `null`; an ISO-invalid magnitude (finite but outside the Date
- * range) also resolves `null` — never an `Invalid Date` throw.
- */
-export function toIsoPairCreatedAt(ms: unknown): string | null {
-  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms <= 0) return null;
-  const at = new Date(ms);
-  return Number.isNaN(at.getTime()) ? null : at.toISOString();
-}
-
-/**
- * Trimmed-or-null string guard for the ATH-seed plumbing (dexter plan
- * todo 68): a blank/absent pool address resolves `null` (the seed then
- * skips with zero calls), never an empty-string key.
- */
-export function nonEmptyTrimmed(value: unknown): string | null {
-  if (typeof value !== 'string') return null;
-  const trimmed = value.trim();
-  return trimmed === '' ? null : trimmed;
-}
-
-/**
- * Which side of a DexScreener best pair OUR address sits on (dexter
- * plan todo 68): compares the summary's base/quote token addresses
- * case-insensitively and resolves `null` when neither matches (the
- * discovery selection side-checks already, todo 20 — this is the
- * plumbing tail, not a second validation layer).
- */
-export function dexscreenerPoolSide(
-  baseTokenAddress: unknown,
-  quoteTokenAddress: unknown,
-  address: string,
-): 'base' | 'quote' | null {
-  const wanted = (address ?? '').trim().toLowerCase();
-  if (wanted === '') return null;
-  const base = nonEmptyTrimmed(baseTokenAddress)?.toLowerCase();
-  if (base === wanted) return 'base';
-  const quote = nonEmptyTrimmed(quoteTokenAddress)?.toLowerCase();
-  if (quote === wanted) return 'quote';
-  return null;
-}
+import { SNAPSHOT_BONDING_CURVE_REPLAY_MAX_AGE_MS } from '../domain/snapshot-bonding-curve-replay';
+import { SNAPSHOT_EXTRAS_REPLAY_MAX_AGE_MS } from '../domain/snapshot-extras-replay';
+import type { VenueMarketReading } from '../domain/snapshot-venue-market';
 
 /**
  * GeckoTerminal launchpad hints the snapshot seam accepts (dexter plan
@@ -1529,18 +1485,16 @@ export class AddressSnapshotService {
         supporting,
       });
       this.logger.log(
-        `swr-now chain=${knownId} ageMs=${roundMs(swr.staleAgeMs)} ` +
-          `swrMs=${swrMs} refresh=${refresh} ` +
-          `req=${requestId} requested=${requestedLabel} ` +
-          `served=${sanitizeAuditValue(swr.key)} ` +
-          `asOf=${formatServeAsOf(
-            buildServeAsOf({
-              snapshot: swr,
-              servedAt: new Date().toISOString(),
-              replayedAt: swr.staleAsOf,
-            }),
-          )} ` +
-          `totalMs=${Math.round(performance.now() - startedAt)}`,
+        formatSwrNowAuditLine({
+          chain: knownId,
+          snapshot: swr,
+          swrMs,
+          refresh,
+          requestId,
+          requestedLabel,
+          servedAt: new Date().toISOString(),
+          totalMs: Math.round(performance.now() - startedAt),
+        }),
       );
       return swr;
     }
@@ -1561,16 +1515,16 @@ export class AddressSnapshotService {
       });
       await this.persistInvalid(invalid, cacheKey);
       this.logger.log(
-        `existence-gate chain=${knownId} verdict=missing existenceMs=${existenceMs} ` +
-          `req=${requestId} requested=${requestedLabel} ` +
-          `served=${sanitizeAuditValue(invalid.key)} ` +
-          `asOf=${formatServeAsOf(
-            buildServeAsOf({
-              snapshot: invalid,
-              servedAt: new Date().toISOString(),
-            }),
-          )} ` +
-          `kindMs=${kindMs} totalMs=${Math.round(performance.now() - startedAt)}`,
+        formatExistenceGateAuditLine({
+          chain: knownId,
+          snapshot: invalid,
+          existenceMs,
+          requestId,
+          requestedLabel,
+          servedAt: new Date().toISOString(),
+          kindMs,
+          totalMs: Math.round(performance.now() - startedAt),
+        }),
       );
       return invalid;
     }
@@ -1642,21 +1596,22 @@ export class AddressSnapshotService {
       });
       this.observeGovernor(built.snapshot.providerErrors);
       this.logger.log(
-        `direct-fast-path chain=${knownId} served=fast directMs=${directMs} ` +
-          `discoveryMs=${roundMs(fast.timings.discoveryMs)} ` +
-          `kindMs=${kindMs} tailMs=${built.tailMs} ` +
-          `breakerSkipped=${prepared.breakerSkipped.length} ` +
-          `governorShed=${prepared.shedCount} ` +
-          `existence=${existenceLabel} existenceMs=${existenceMs} ` +
-          `req=${requestId} requested=${requestedLabel} ` +
-          `served=${sanitizeAuditValue(built.snapshot.key)} ` +
-          `asOf=${formatServeAsOf(
-            buildServeAsOf({
-              snapshot: built.snapshot,
-              servedAt: new Date().toISOString(),
-            }),
-          )} ` +
-          `totalMs=${Math.round(performance.now() - startedAt)}`,
+        formatFastPathAuditLine({
+          chain: knownId,
+          snapshot: built.snapshot,
+          directMs,
+          discoveryMs: fast.timings.discoveryMs,
+          kindMs,
+          tailMs: built.tailMs,
+          breakerSkipped: prepared.breakerSkipped.length,
+          governorShed: prepared.shedCount,
+          existenceLabel,
+          existenceMs,
+          requestId,
+          requestedLabel,
+          servedAt: new Date().toISOString(),
+          totalMs: Math.round(performance.now() - startedAt),
+        }),
       );
       this.compareToleranceInBackground(
         fanoutP,
@@ -1701,20 +1656,22 @@ export class AddressSnapshotService {
     });
     this.observeGovernor(built.snapshot.providerErrors);
     this.logger.log(
-      `direct-fast-path chain=${knownId} served=fanout directMs=${directMs} ` +
-        `fanoutMs=${fanoutMs} kindMs=${kindMs} tailMs=${built.tailMs} ` +
-        `breakerSkipped=${prepared.breakerSkipped.length} ` +
-        `governorShed=${prepared.shedCount} ` +
-        `existence=${existenceLabel} existenceMs=${existenceMs} ` +
-        `req=${requestId} requested=${requestedLabel} ` +
-        `served=${sanitizeAuditValue(built.snapshot.key)} ` +
-        `asOf=${formatServeAsOf(
-          buildServeAsOf({
-            snapshot: built.snapshot,
-            servedAt: new Date().toISOString(),
-          }),
-        )} ` +
-        `totalMs=${Math.round(performance.now() - startedAt)}`,
+      formatFanoutAuditLine({
+        chain: knownId,
+        snapshot: built.snapshot,
+        directMs,
+        fanoutMs,
+        kindMs,
+        tailMs: built.tailMs,
+        breakerSkipped: prepared.breakerSkipped.length,
+        governorShed: prepared.shedCount,
+        existenceLabel,
+        existenceMs,
+        requestId,
+        requestedLabel,
+        servedAt: new Date().toISOString(),
+        totalMs: Math.round(performance.now() - startedAt),
+      }),
     );
     return built.snapshot;
   }
@@ -1862,14 +1819,7 @@ export class AddressSnapshotService {
   private toBondingCurveInfo(
     raw: BondingCurveReading | null | typeof TAIL_TIMEOUT,
   ): BondingCurveInfo | null {
-    if (raw === null || raw === TAIL_TIMEOUT) return null;
-    return {
-      onCurve: true,
-      launchpadId: raw.launchpadId,
-      quoteSymbol: raw.quoteSymbol,
-      quoteMint: raw.quoteMint,
-      progressPercent: raw.progressPercent,
-    };
+    return toBondingCurveInfo(raw === TAIL_TIMEOUT ? null : raw);
   }
 
   /**
@@ -1910,31 +1860,7 @@ export class AddressSnapshotService {
     readonly providerErrors: Record<string, string>;
     readonly sources?: ReadonlyArray<string>;
   }): AddressSnapshot {
-    return {
-      chain: args.id.chain,
-      address: args.id.address,
-      kind: args.id.kind,
-      key: args.id.key,
-      status: 'invalid',
-      stale: false,
-      staleAsOf: null,
-      staleAgeMs: null,
-      degraded: false,
-      assetId: null,
-      launchpad: null,
-      // Invalid cards have no curve by construction, unconditionally
-      // (§10.16: a dead address is never "on curve"). Not part of the
-      // persisted quote, so no replay bound applies here.
-      bondingCurve: null,
-      venue: null,
-      pairCreatedAt: null,
-      honeypot: null,
-      fdvAth: null,
-      providers: args.supporting,
-      sources: args.sources ?? [],
-      providerErrors: args.providerErrors,
-      ...emptySnapshotQuote(),
-    };
+    return buildInvalidSnapshotCard(args);
   }
 
   /**
@@ -2041,18 +1967,11 @@ export class AddressSnapshotService {
     // pattern the curve uses. The spread goes AFTER `...row.quote` so
     // the guard — not the persisted key — is the ONE winner (past the
     // bound or corrupt → honest `null`).
-    const replayedExtras = extrasForReplay(
-      row.quote,
-      ageMs,
-      SNAPSHOT_EXTRAS_REPLAY_MAX_AGE_MS,
-    );
-    return {
-      chain: args.id.chain,
-      address: args.id.address,
-      kind: args.id.kind,
-      key: args.id.key,
-      status: 'ready',
-      stale: true,
+    return buildReplayedSnapshotCard({
+      id: args.id,
+      supporting: args.supporting,
+      rowQuote: row.quote,
+      rowSources: row.sources,
       staleAsOf: row.createdAt,
       staleAgeMs: ageMs,
       degraded: false,
@@ -2061,31 +1980,12 @@ export class AddressSnapshotService {
         args.inputValue,
         row.quote,
       ),
-      // PERSISTED curve replay (`rick-compact-card` §10.16 replay
-      // follow-up): `quote.bondingCurve` rides the row (jsonb, no
-      // migration) and serves VERBATIM while the row is inside
-      // `SNAPSHOT_BONDING_CURVE_REPLAY_MAX_AGE_MS` (default 10 min)
-      // AND passes the structural guard. Past the bound, a legacy row
-      // without the key, or a corrupt object → `null` → FULL card
-      // (the curve may already have graduated). Assigned AFTER both
-      // spreads on purpose: `...row.quote` carries the persisted key,
-      // so the explicit line is the ONE winner.
       honeypot: null,
       fdvAth,
-      providers: args.supporting,
-      sources: [...row.sources],
       providerErrors: { 'swr-now': swrNowNote(ageMs) },
-      ...emptySnapshotQuote(),
-      ...row.quote,
-      bondingCurve: curveForReplay(
-        row.quote.bondingCurve,
-        ageMs,
-        SNAPSHOT_BONDING_CURVE_REPLAY_MAX_AGE_MS,
-      ),
-      ...replayedExtras,
-      devWallets: row.quote.devWallets ?? null,
-      devPctSupply: row.quote.devPctSupply ?? null,
-    };
+      bondingCurveReplayMaxAgeMs: SNAPSHOT_BONDING_CURVE_REPLAY_MAX_AGE_MS,
+      extrasReplayMaxAgeMs: SNAPSHOT_EXTRAS_REPLAY_MAX_AGE_MS,
+    });
   }
 
   /**
@@ -2669,131 +2569,32 @@ export class AddressSnapshotService {
     // the picked pool fills only a null (zero extra calls), and the
     // Gecko-only class stops reading honest `null`. The merged ms also
     // anchors the ATH seed (below), so an ATH can never predate the pool.
-    const mergedPairCreatedAtMs =
-      pairCreatedAtMs ?? derivedResolution.market?.poolCreatedAtMs ?? null;
+    const mergedVenueAndPair = mergeVenueAndPairCreatedAt({
+      venue,
+      pairCreatedAtMs,
+      market: derivedResolution.market,
+      tailNotes,
+    });
+    const mergedPairCreatedAtMs = mergedVenueAndPair.mergedPairCreatedAtMs;
     const pairCreatedAt = toIsoPairCreatedAt(mergedPairCreatedAtMs);
-    // Venue fallback from the derivation pick (zero extra calls): the
-    // OHLC-derivation leg already called `getTokenPools` +
-    // `selectPoolQuote`, so its pick names the SAME pool the second
-    // Gecko read in `resolveVenue` would have named. Only fills a null:
-    // a real tail venue (DexScreener or Gecko) ALWAYS wins. `sources`
-    // is untouched (venue is a live extra, not a persisted quote field;
-    // the derivation already claims `geckoterminal` when it filled
-    // quote fields).
-    if (venue === null && derivedResolution.market?.dexId) {
-      venue = toVenueOrNull({
-        dexId: derivedResolution.market.dexId,
-        labels: [],
-      });
-      // Honesty of `providerErrors`: the tail timed out, but the field
-      // did NOT stay null — say what actually happened. A silent tail
-      // failure has no note and needs none.
-      const venueNote = tailNotes['tail:venue'];
-      if (venueNote !== undefined && venueNote.includes('degraded to null')) {
-        tailNotes['tail:venue'] = venueNote.replace(
-          'degraded to null',
-          'venue filled from derivation pool',
-        );
-      }
+    venue = mergedVenueAndPair.venue;
+    const resolvedTailNotes = mergedVenueAndPair.tailNotes;
+    const sealedQuote = sealSnapshotQuote({
+      chain: knownId,
+      address: inputValue,
+      outcomeQuote: outcome.quote,
+      outcomeSources: outcome.sources,
+      derivedChange24h,
+      derivedSource: derivedResolution.source,
+      market: derivedResolution.market,
+      lpLock,
+      bondingCurve: args.bondingCurve,
+    });
+    for (const line of sealedQuote.debugLogs) {
+      this.logger.debug(line);
     }
-    const baseQuote: SnapshotQuote =
-      derivedChange24h === null
-        ? outcome.quote
-        : { ...outcome.quote, priceChange24h: derivedChange24h };
-    // Venue market fill (plan todo 72, fork B): the picked pool's
-    // liquidity/volume/change, written NULL-ONLY (`0` is a real reading
-    // and survives). Independent of the FDV seam below; provenance is
-    // appended to `sources` once when it lands.
-    const venueFill = applyVenueMarketFields(
-      baseQuote,
-      derivedResolution.market,
-    );
-    const quote: SnapshotQuote = (() => {
-      const merged: SnapshotQuote = venueFill.quote;
-      // LP lock/burn merge (`rick-compact-card` D3): NULL-ONLY, for the
-      // same reason the chain-honest merge is null-only — RugCheck
-      // (Solana-only) may already carry a real value and the GoPlus
-      // token-level reading must never overwrite measured data. The
-      // quote is readonly, so the merged object is a NEW literal (never
-      // `??=`); `sealed` and the return below consume it.
-      const mergedWithLock: SnapshotQuote = {
-        ...merged,
-        lockedLiquidityPercent:
-          merged.lockedLiquidityPercent ?? lpLock?.lockedPercent ?? null,
-        burnedPercent: merged.burnedPercent ?? lpLock?.burnedPercent ?? null,
-        // Persisted pump.fun curve (`rick-compact-card` §10.16 replay
-        // follow-up): the SINGLE seam that composes the quote also seals
-        // the curve into it, so `history.save({ quote })` writes it into
-        // the existing `snapshot_history.quote` jsonb (NO migration, NO
-        // new column) and both serve cache paths carry it. The field is
-        // deliberately NOT in `SNAPSHOT_QUOTE_FIELDS`: no fetcher ever
-        // writes it (same rule as `fdvProvenance`). It survives
-        // `applyComputedFdv` + `resolvedQuote` by spread.
-        bondingCurve: args.bondingCurve,
-      };
-      // Single-seam computed FDV (dexter plan todo 38; null-only
-      // DexScreener fallback todo 61): provider-reported `fdvUsd` NEVER
-      // survives as a computed value — `fdv = price×(total ?? max)`
-      // with the `marketCapOf`/`isSanePrice` guard vocabulary, else
-      // null; `circulating` never feeds FDV (MC input only). NULL-ONLY
-      // fallback: when (and only when) the computed product is null,
-      // the seam serves the dedicated `dexscreenerFdvUsd` leg field
-      // (written by the dexscreener fetcher alone — the generic merged
-      // `fdvUsd` is never a fallback source, Gecko lesson), tagged
-      // `fdvProvenance: 'dexscreener'`; a healthy computed value wins
-      // ALWAYS (WENCAT/INCOME byte-identical; the Solana fast path
-      // carries no DSC payload → unchanged). MC is recomputed as
-      // `price×circ` when `circ` is present (no MC>FDV cards); when
-      // `circ` is absent the merged MC is kept (mint supply ~=
-      // circulating for most SPL mints, so MC≈FDV for fixed supply —
-      // same pattern as `marketCapOf` in direct-fast-path.service.ts).
-      const sealed = applyComputedFdv(mergedWithLock);
-      if (
-        sealed.reportedFdvUsd !== null &&
-        (sealed.fdvUsd === null ||
-          Math.abs(sealed.reportedFdvUsd - sealed.fdvUsd) >
-            computedFdvEpsilonBound(sealed.fdvUsd ?? sealed.reportedFdvUsd))
-      ) {
-        this.logger.debug(
-          `computed-fdv discarded provider-reported fdv ` +
-            `chain=${knownId} address=${inputValue} ` +
-            `reported=${sealed.reportedFdvUsd} served=${sealed.fdvUsd} ` +
-            `provenance=${sealed.fdvProvenance}`,
-        );
-      }
-      if (
-        sealed.marketCapRecomputed &&
-        sealed.reportedMarketCapUsd !== null &&
-        sealed.reportedMarketCapUsd !== sealed.marketCapUsd
-      ) {
-        this.logger.debug(
-          `computed-fdv recohered marketCap ` +
-            `chain=${knownId} address=${inputValue} ` +
-            `reported=${sealed.reportedMarketCapUsd} computed=${sealed.marketCapUsd}`,
-        );
-      }
-      return {
-        ...mergedWithLock,
-        fdvUsd: sealed.fdvUsd,
-        marketCapUsd: sealed.marketCapUsd,
-        fdvProvenance: sealed.fdvProvenance,
-      };
-    })();
-    const derivedSource = derivedResolution.source;
-    const sources = (() => {
-      const next = [...outcome.sources];
-      if (derivedChange24h !== null && derivedSource !== null) {
-        next.push(derivedSource);
-      }
-      // Venue-fill provenance (plan todo 72): the numbers came from the
-      // GeckoTerminal pool, so name it — ONCE (a contributing gecko
-      // fetcher may already have added it) and never as `-ohlcv` (no
-      // candle series was fetched on this path).
-      if (venueFill.applied && !next.includes('geckoterminal')) {
-        next.push('geckoterminal');
-      }
-      return next.length === outcome.sources.length ? outcome.sources : next;
-    })();
+    const quote: SnapshotQuote = sealedQuote.quote;
+    const sources = sealedQuote.sources;
     // A derived change rescues an otherwise field-less aggregate: the
     // snapshot carries one honest live field, so stale replay and the
     // pending status both stand down for it.
@@ -2836,14 +2637,7 @@ export class AddressSnapshotService {
     // below the in-flight FDV (max-only, never retrocedes) — a new
     // peak being observed live. `ath === null` (cold-start, no seed)
     // stays null: the clamp NEVER invents an ATH.
-    if (
-      fdvAth !== null &&
-      typeof quote.fdvUsd === 'number' &&
-      Number.isFinite(quote.fdvUsd) &&
-      quote.fdvUsd > fdvAth.fdvUsd
-    ) {
-      fdvAth = { fdvUsd: quote.fdvUsd, at: new Date().toISOString() };
-    }
+    fdvAth = clampFdvAth(fdvAth, quote.fdvUsd);
     const knownFetcherNames = new Set(
       this.providers.listProviders().map((provider) => provider.name),
     );
@@ -2899,31 +2693,12 @@ export class AddressSnapshotService {
         }
       }
     }
-    const providerErrors: Record<string, string> = { ...outcome.errors };
-    for (const name of args.breakerSkipped) {
-      providerErrors[name] =
-        'breaker skip (open 30s cool-off or half-open probe busy) — fail-open (resets on deploy)';
-    }
-    if (args.governor !== null) {
-      providerErrors[args.governor.key] = args.governor.value;
-    }
-    for (const [k, v] of Object.entries(tailNotes)) {
-      providerErrors[k] = v;
-    }
-    // Public-RPC rotation audit (dexter plan todo 42): backoff
-    // enter/exit notes ride the existing providerErrors channel (same
-    // seam the governor/breaker read — no new metrics, no parallel
-    // control loop). Drain-once per snapshot; null fastPath drains none.
-    if (this.fastPath !== null && this.fastPath !== undefined) {
-      const rotationNotes = this.fastPath.drainRotationNotes?.() ?? [];
-      for (const note of rotationNotes) {
-        providerErrors[note.key] = note.value;
-      }
-    }
+    const fastPathSkipNotes: Array<{ key: string; value: string }> = [];
     if (args.skipDevHoldings && kind === 'token') {
-      // Fast card: dev holdings need their own aggregator round trip,
-      // outside the 800ms budget by design — marked, never silent.
-      providerErrors['dev:fast-path'] = 'skipped (fast-path budget)';
+      fastPathSkipNotes.push({
+        key: 'dev:fast-path',
+        value: 'skipped (fast-path budget)',
+      });
     }
     if (
       args.skipHoneypot &&
@@ -2933,15 +2708,23 @@ export class AddressSnapshotService {
       this.goplus !== undefined &&
       goplusChain !== null
     ) {
-      // Fast card: the honeypot tail leg did not run — marked with the
-      // SAME semantics as `dev:fast-path` (`degraded: true`). Chains
-      // out of GoPlus scope (solana/robinhood/…) stay silent: the gate
-      // above answers false there.
-      providerErrors['honeypot:fast-path'] = 'skipped (fast-path budget)';
+      fastPathSkipNotes.push({
+        key: 'honeypot:fast-path',
+        value: 'skipped (fast-path budget)',
+      });
     }
-    for (const [k, v] of Object.entries(devErrors)) {
-      providerErrors[k] = v;
-    }
+    const providerErrors = assembleProviderErrors({
+      outcomeErrors: outcome.errors,
+      breakerSkipped: args.breakerSkipped,
+      governor: args.governor,
+      tailNotes: resolvedTailNotes,
+      rotationNotes:
+        this.fastPath !== null && this.fastPath !== undefined
+          ? (this.fastPath.drainRotationNotes?.() ?? [])
+          : [],
+      fastPathSkipNotes,
+      devErrors,
+    });
     // Serve-stale floor (dexter plan todo 19b1, NO background
     // refresh by design): the request that finds providers down
     // replays the newest ready history row WITH the stale bit; the
@@ -2969,27 +2752,11 @@ export class AddressSnapshotService {
         // (unparseable timestamp) falls through to honest pending —
         // never a bit with no age.
         if (isStaleTrioValid(true, staleAsOf, staleAgeMs)) {
-          // Replayable live extras (T5): prefer the value THIS request
-          // resolved live; fall back to the row's persisted copy under
-          // the same age bound the curve uses. Assigned AFTER the quote
-          // spread (a persisted key must never bypass the bound).
-          const replayedExtras = extrasForReplay(
-            staleRow.quote,
-            staleAgeMs,
-            SNAPSHOT_EXTRAS_REPLAY_MAX_AGE_MS,
-          );
-          const staleExtras = {
-            launchpad: launchpad ?? replayedExtras.launchpad,
-            venue: venue ?? replayedExtras.venue,
-            pairCreatedAt: pairCreatedAt ?? replayedExtras.pairCreatedAt,
-          };
-          const stale: AddressSnapshot = {
-            chain: id.chain,
-            address: id.address,
-            kind: id.kind,
-            key: id.key,
-            status: 'ready',
-            stale: true,
+          const stale = buildReplayedSnapshotCard({
+            id,
+            supporting,
+            rowQuote: staleRow.quote,
+            rowSources: staleRow.sources,
             staleAsOf,
             staleAgeMs,
             degraded: isTailDegraded(providerErrors),
@@ -3000,27 +2767,12 @@ export class AddressSnapshotService {
             ),
             honeypot,
             fdvAth,
-            providers: supporting,
-            sources: [...staleRow.sources],
             providerErrors,
-            ...emptySnapshotQuote(),
-            ...staleRow.quote,
-            // PERSISTED curve replay (§10.16 replay follow-up): same
-            // rule as SWR-now — served verbatim while the ROW is
-            // inside `SNAPSHOT_BONDING_CURVE_REPLAY_MAX_AGE_MS` and the
-            // object passes the structural guard; otherwise `null` →
-            // FULL card. AFTER the spreads so the persisted key can
-            // never win when the bound is exceeded.
-            bondingCurve: curveForReplay(
-              staleRow.quote.bondingCurve,
-              staleAgeMs,
+            liveExtras: { launchpad, venue, pairCreatedAt },
+            bondingCurveReplayMaxAgeMs:
               SNAPSHOT_BONDING_CURVE_REPLAY_MAX_AGE_MS,
-            ),
-            ...staleExtras,
-            devWallets: staleRow.quote.devWallets ?? null,
-            devPctSupply: staleRow.quote.devPctSupply ?? null,
-          };
-          // A real history row is serving: the pending streak ends.
+            extrasReplayMaxAgeMs: SNAPSHOT_EXTRAS_REPLAY_MAX_AGE_MS,
+          });
           this.aging?.clear(id.key, kind);
           return { snapshot: stale, tailMs };
         }
@@ -3074,50 +2826,28 @@ export class AddressSnapshotService {
             quote,
             providerErrors,
           );
-    const resolvedQuote: SnapshotQuote =
-      metadataIdentity === null
-        ? {
-            ...quote,
-            identityProvenance:
-              outcome.quote.identityProvenance ??
-              (quote.symbol !== null || quote.name !== null ? 'market' : null),
-          }
-        : {
-            ...quote,
-            symbol: metadataIdentity.symbol ?? quote.symbol,
-            name: metadataIdentity.name ?? quote.name,
-            identityProvenance: 'metadata',
-          };
-    const snapshot: AddressSnapshot = {
-      chain: id.chain,
-      address: id.address,
-      kind: id.kind,
-      key: id.key,
+    const resolvedQuote = applyMetadataIdentity(
+      quote,
+      outcome.quote.identityProvenance,
+      metadataIdentity,
+    );
+    const snapshot = buildLiveSnapshotCard({
+      id,
       status: quoteFailed && devWallets === null ? 'pending' : 'ready',
-      stale: false,
-      staleAsOf: null,
-      staleAgeMs: null,
-      degraded: isTailDegraded(providerErrors),
       assetId: await this.resolveAssetId(knownId, inputValue, resolvedQuote),
       launchpad,
       venue,
       pairCreatedAt,
       honeypot,
       fdvAth,
-      providers: supporting,
+      supporting,
       sources,
       providerErrors,
-      ...emptySnapshotQuote(),
-      ...resolvedQuote,
-      // SPREAD-ORDER PIN (§10.16 replay follow-up): `emptySnapshotQuote`
-      // and `resolvedQuote` both carry a `bondingCurve` key, so the
-      // explicit required top-level value goes AFTER them — it can never
-      // be clobbered by a quote spread. Value is the same one sealed
-      // into the persisted quote above.
+      resolvedQuote,
       bondingCurve: args.bondingCurve,
       devWallets,
       devPctSupply,
-    };
+    });
     // Fresh data is serving: any pending streak for this key ends
     // (dexter plan todo 21d clear site; the aging-escalated invalid
     // above deliberately does NOT clear — it re-escalates).

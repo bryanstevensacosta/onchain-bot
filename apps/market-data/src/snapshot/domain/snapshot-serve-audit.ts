@@ -175,3 +175,140 @@ export function newServeRequestId(
 ): string {
   return `r${Math.trunc(atMs).toString(36)}-${suffix}`;
 }
+
+/** Log helper: nullable ms renders as `n/a` (never crashes the line). */
+export const roundMs = (ms: number | null): string =>
+  ms === null ? 'n/a' : String(Math.round(ms));
+
+export interface SwrNowAuditLineInput {
+  readonly chain: string;
+  readonly snapshot: AddressSnapshot;
+  readonly swrMs: number;
+  readonly refresh: 'started' | 'deduped';
+  readonly requestId: string;
+  readonly requestedLabel: string;
+  readonly servedAt: string;
+  readonly totalMs: number;
+}
+
+export function formatSwrNowAuditLine(input: SwrNowAuditLineInput): string {
+  const asOf = formatServeAsOf(
+    buildServeAsOf({
+      snapshot: input.snapshot,
+      servedAt: input.servedAt,
+      replayedAt: input.snapshot.staleAsOf,
+    }),
+  );
+  return (
+    `swr-now chain=${input.chain} ageMs=${roundMs(input.snapshot.staleAgeMs)} ` +
+    `swrMs=${input.swrMs} refresh=${input.refresh} ` +
+    `req=${input.requestId} requested=${input.requestedLabel} ` +
+    `served=${sanitizeAuditValue(input.snapshot.key)} ` +
+    `asOf=${asOf} ` +
+    `totalMs=${input.totalMs}`
+  );
+}
+
+export interface ExistenceGateAuditLineInput {
+  readonly chain: string;
+  readonly snapshot: AddressSnapshot;
+  readonly existenceMs: number;
+  readonly requestId: string;
+  readonly requestedLabel: string;
+  readonly servedAt: string;
+  readonly kindMs: number;
+  readonly totalMs: number;
+}
+
+export function formatExistenceGateAuditLine(
+  input: ExistenceGateAuditLineInput,
+): string {
+  const asOf = formatServeAsOf(
+    buildServeAsOf({
+      snapshot: input.snapshot,
+      servedAt: input.servedAt,
+    }),
+  );
+  return (
+    `existence-gate chain=${input.chain} verdict=missing existenceMs=${input.existenceMs} ` +
+    `req=${input.requestId} requested=${input.requestedLabel} ` +
+    `served=${sanitizeAuditValue(input.snapshot.key)} ` +
+    `asOf=${asOf} ` +
+    `kindMs=${input.kindMs} totalMs=${input.totalMs}`
+  );
+}
+
+export interface FastPathAuditLineInput {
+  readonly chain: string;
+  readonly snapshot: AddressSnapshot;
+  readonly directMs: number;
+  readonly discoveryMs: number | null;
+  readonly kindMs: number;
+  readonly tailMs: number;
+  readonly breakerSkipped: number;
+  readonly governorShed: number;
+  readonly existenceLabel: string;
+  readonly existenceMs: number;
+  readonly requestId: string;
+  readonly requestedLabel: string;
+  readonly servedAt: string;
+  readonly totalMs: number;
+}
+
+export function formatFastPathAuditLine(input: FastPathAuditLineInput): string {
+  const asOf = formatServeAsOf(
+    buildServeAsOf({
+      snapshot: input.snapshot,
+      servedAt: input.servedAt,
+    }),
+  );
+  return (
+    `direct-fast-path chain=${input.chain} served=fast directMs=${input.directMs} ` +
+    `discoveryMs=${roundMs(input.discoveryMs)} ` +
+    `kindMs=${input.kindMs} tailMs=${input.tailMs} ` +
+    `breakerSkipped=${input.breakerSkipped} ` +
+    `governorShed=${input.governorShed} ` +
+    `existence=${input.existenceLabel} existenceMs=${input.existenceMs} ` +
+    `req=${input.requestId} requested=${input.requestedLabel} ` +
+    `served=${sanitizeAuditValue(input.snapshot.key)} ` +
+    `asOf=${asOf} ` +
+    `totalMs=${input.totalMs}`
+  );
+}
+
+export interface FanoutAuditLineInput {
+  readonly chain: string;
+  readonly snapshot: AddressSnapshot;
+  readonly directMs: number;
+  readonly fanoutMs: number;
+  readonly kindMs: number;
+  readonly tailMs: number;
+  readonly breakerSkipped: number;
+  readonly governorShed: number;
+  readonly existenceLabel: string;
+  readonly existenceMs: number;
+  readonly requestId: string;
+  readonly requestedLabel: string;
+  readonly servedAt: string;
+  readonly totalMs: number;
+}
+
+export function formatFanoutAuditLine(input: FanoutAuditLineInput): string {
+  const asOf = formatServeAsOf(
+    buildServeAsOf({
+      snapshot: input.snapshot,
+      servedAt: input.servedAt,
+    }),
+  );
+  return (
+    `direct-fast-path chain=${input.chain} served=fanout directMs=${input.directMs} ` +
+    `fanoutMs=${input.fanoutMs} kindMs=${input.kindMs} tailMs=${input.tailMs} ` +
+    `breakerSkipped=${input.breakerSkipped} ` +
+    `governorShed=${input.governorShed} ` +
+    `existence=${input.existenceLabel} existenceMs=${input.existenceMs} ` +
+    `req=${input.requestId} requested=${input.requestedLabel} ` +
+    `served=${sanitizeAuditValue(input.snapshot.key)} ` +
+    `asOf=${asOf} ` +
+    `totalMs=${input.totalMs}`
+  );
+}

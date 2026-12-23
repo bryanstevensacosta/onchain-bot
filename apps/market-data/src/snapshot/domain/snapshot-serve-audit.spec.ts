@@ -11,8 +11,13 @@ import { SNAPSHOT_QUOTE_FIELDS } from './snapshot-quote.types';
 import type { AddressSnapshot } from './snapshot.types';
 import {
   buildServeAsOf,
+  formatExistenceGateAuditLine,
+  formatFanoutAuditLine,
+  formatFastPathAuditLine,
   formatServeAsOf,
+  formatSwrNowAuditLine,
   newServeRequestId,
+  roundMs,
   sanitizeAuditValue,
   SERVE_AUDIT_ATH_FIELD,
   SERVE_AUDIT_LIVE_FIELDS,
@@ -252,5 +257,97 @@ describe('sanitizeAuditValue', () => {
   it('renders null/undefined as empty, never the literal "null"', () => {
     expect(sanitizeAuditValue(null)).toBe('');
     expect(sanitizeAuditValue(undefined)).toBe('');
+  });
+});
+
+describe('serve-audit line formatters', () => {
+  it('roundMs renders null as n/a and rounds numbers', () => {
+    expect(roundMs(null)).toBe('n/a');
+    expect(roundMs(12.6)).toBe('13');
+  });
+
+  it('formats swr-now line with replay clock', () => {
+    const snap = snapshotOf({
+      stale: true,
+      staleAsOf: REPLAYED_AT,
+      staleAgeMs: 45_200.4,
+      priceUsd: 2.5,
+    });
+    const line = formatSwrNowAuditLine({
+      chain: 'solana',
+      snapshot: snap,
+      swrMs: 3,
+      refresh: 'started',
+      requestId: 'r1-abc',
+      requestedLabel: 'ReqMint',
+      servedAt: SERVED_AT,
+      totalMs: 7,
+    });
+    expect(line).toBe(
+      `swr-now chain=solana ageMs=45200 swrMs=3 refresh=started req=r1-abc requested=ReqMint served=${snap.key} asOf={priceUsd:${REPLAYED_AT}} totalMs=7`,
+    );
+  });
+
+  it('formats existence-gate line with empty asOf for invalid card', () => {
+    const snap = snapshotOf({ status: 'invalid' });
+    const line = formatExistenceGateAuditLine({
+      chain: 'ethereum',
+      snapshot: snap,
+      existenceMs: 55,
+      requestId: 'r2-def',
+      requestedLabel: '0xdead',
+      servedAt: SERVED_AT,
+      kindMs: 1,
+      totalMs: 58,
+    });
+    expect(line).toBe(
+      `existence-gate chain=ethereum verdict=missing existenceMs=55 req=r2-def requested=0xdead served=${snap.key} asOf={} kindMs=1 totalMs=58`,
+    );
+  });
+
+  it('formats served=fast line verbatim', () => {
+    const snap = snapshotOf({ priceUsd: 1.5 });
+    const line = formatFastPathAuditLine({
+      chain: 'solana',
+      snapshot: snap,
+      directMs: 120,
+      discoveryMs: null,
+      kindMs: 2,
+      tailMs: 40,
+      breakerSkipped: 1,
+      governorShed: 0,
+      existenceLabel: 'exists',
+      existenceMs: 15,
+      requestId: 'r3-ghi',
+      requestedLabel: 'MintA',
+      servedAt: SERVED_AT,
+      totalMs: 180,
+    });
+    expect(line).toBe(
+      `direct-fast-path chain=solana served=fast directMs=120 discoveryMs=n/a kindMs=2 tailMs=40 breakerSkipped=1 governorShed=0 existence=exists existenceMs=15 req=r3-ghi requested=MintA served=${snap.key} asOf={priceUsd:${SERVED_AT}} totalMs=180`,
+    );
+  });
+
+  it('formats served=fanout line verbatim', () => {
+    const snap = snapshotOf({ priceUsd: 1.5 });
+    const line = formatFanoutAuditLine({
+      chain: 'solana',
+      snapshot: snap,
+      directMs: 10,
+      fanoutMs: 250,
+      kindMs: 2,
+      tailMs: 60,
+      breakerSkipped: 0,
+      governorShed: 2,
+      existenceLabel: 'skipped',
+      existenceMs: 0,
+      requestId: 'r4-jkl',
+      requestedLabel: 'MintB',
+      servedAt: SERVED_AT,
+      totalMs: 325,
+    });
+    expect(line).toBe(
+      `direct-fast-path chain=solana served=fanout directMs=10 fanoutMs=250 kindMs=2 tailMs=60 breakerSkipped=0 governorShed=2 existence=skipped existenceMs=0 req=r4-jkl requested=MintB served=${snap.key} asOf={priceUsd:${SERVED_AT}} totalMs=325`,
+    );
   });
 });

@@ -25,3 +25,43 @@ export function toVenueOrNull(raw: unknown): SnapshotVenue | null {
   );
   return { dexId: dexId.trim(), labels: clean };
 }
+
+/**
+ * Raw epoch ms -> ISO for `AddressSnapshot.pairCreatedAt` (dexter
+ * plan todo 63). Single conversion seam: non-number, non-finite,
+ * `<= 0` or out-of-range Date magnitudes resolve `null`.
+ */
+export function toIsoPairCreatedAt(ms: unknown): string | null {
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms <= 0) return null;
+  const at = new Date(ms);
+  return Number.isNaN(at.getTime()) ? null : at.toISOString();
+}
+
+/**
+ * Trimmed-or-null string guard for ATH-seed plumbing (dexter plan
+ * todo 68): blank/absent values resolve `null`, never empty keys.
+ */
+export function nonEmptyTrimmed(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed === '' ? null : trimmed;
+}
+
+/**
+ * Which side of a DexScreener best pair OUR address sits on (dexter
+ * plan todo 68): compares base/quote token addresses case-insensitively
+ * and resolves `null` when neither matches.
+ */
+export function dexscreenerPoolSide(
+  baseTokenAddress: unknown,
+  quoteTokenAddress: unknown,
+  address: string,
+): 'base' | 'quote' | null {
+  const wanted = (address ?? '').trim().toLowerCase();
+  if (wanted === '') return null;
+  const base = nonEmptyTrimmed(baseTokenAddress)?.toLowerCase();
+  if (base === wanted) return 'base';
+  const quote = nonEmptyTrimmed(quoteTokenAddress)?.toLowerCase();
+  if (quote === wanted) return 'quote';
+  return null;
+}
