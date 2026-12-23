@@ -225,7 +225,13 @@ export function decodeUint128Return(data: string): bigint | null {
   }
 }
 
-const ASCII_CONTROL_ONLY = /^[\x00-\x1f\x7f]*$/;
+function isAsciiControlOnly(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code > 0x1f && code !== 0x7f) return false;
+  }
+  return true;
+}
 
 /**
  * Decode an ERC-20 `symbol()` / `name()` return value.
@@ -266,7 +272,7 @@ export function decodeErc20StringReturn(hex: string): string | null {
       return null;
     }
     const cleaned = decoded.replace(/\0/g, '').trim();
-    if (cleaned === '' || ASCII_CONTROL_ONLY.test(cleaned)) return null;
+    if (cleaned === '' || isAsciiControlOnly(cleaned)) return null;
     return cleaned;
   } catch {
     return null;
