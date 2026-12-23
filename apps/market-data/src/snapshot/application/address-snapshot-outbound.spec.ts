@@ -1,4 +1,10 @@
 import { AddressSnapshotService } from './address-snapshot.service';
+import { SnapshotFanoutPipelineService } from './snapshot-fanout-pipeline.service';
+import { SnapshotTailEnrichmentService } from './snapshot-tail-enrichment.service';
+import { SnapshotOhlcvDerivationService } from './snapshot-ohlcv-derivation.service';
+import { SnapshotFdvAthService } from './snapshot-fdv-ath.service';
+import { SnapshotReplayPersistenceService } from './snapshot-replay-persistence.service';
+import { SnapshotFinalizerService } from './snapshot-finalizer.service';
 import { SnapshotAggregatorService } from 'aggregators/application/snapshot-aggregator.service';
 import { SnapshotHistoryRepository } from '../infrastructure/snapshot-history.repository';
 import {
@@ -47,15 +53,31 @@ function harness(options: {
     recordFailure: jest.fn(),
   };
   const kinds = { detect: async () => 'token' };
+  const history = new SnapshotHistoryRepository();
+  const fanoutPipeline = new SnapshotFanoutPipelineService(
+    providers as never,
+    new SnapshotAggregatorService(),
+    [okFetcher('dexscreener')],
+    limiter,
+  );
+  const tailEnrichment = new SnapshotTailEnrichmentService();
+  const ohlcvDerivation = new SnapshotOhlcvDerivationService(history);
+  const fdvAth = new SnapshotFdvAthService(history);
+  const replayPersistence = new SnapshotReplayPersistenceService(history);
+  const finalizer = new SnapshotFinalizerService(
+    fanoutPipeline,
+    tailEnrichment,
+    ohlcvDerivation,
+    fdvAth,
+    replayPersistence,
+  );
   const service = new AddressSnapshotService(
     catalog as never,
-    providers as never,
     kinds as never,
-    new SnapshotAggregatorService(),
-    new SnapshotHistoryRepository(),
-    [okFetcher('dexscreener')],
+    fanoutPipeline,
+    replayPersistence,
+    finalizer,
     cache as never,
-    limiter,
   );
   return { service, calls, cache };
 }

@@ -6,24 +6,15 @@ import {
   Optional,
 } from '@nestjs/common';
 import { ChainCatalogPort } from 'chain/application/ports/chain-catalog.port';
-import { ProviderRegistryService } from 'provider/application/provider-registry.service';
 import { CacheService } from 'cache/application/cache.service';
-import { RateLimiterPort } from 'rate-limiter/domain/rate-limiter.port';
 import { AddressIdVo } from 'address/domain/address-id.vo';
 import { AddressKindDetectorService } from 'address/application/address-kind-detector.service';
-import {
+import type {
   AddressSnapshot,
   AddressSnapshotInput,
-  type BondingCurveInfo,
 } from '../domain/snapshot.types';
-import {
-  SNAPSHOT_CACHE_TTL_SECONDS,
-  SNAPSHOT_QUOTE_PROVIDERS,
-  emptySnapshotQuote,
-  resolveStaleMaxAgeMs,
-  type QuoteFetcher,
-  type SnapshotQuote,
-} from '../domain/snapshot-quote.types';
+import { SNAPSHOT_CACHE_TTL_SECONDS } from '../domain/snapshot-quote.types';
+import { isIdentitylessTokenShell } from '../domain/snapshot-latency';
 import {
   formatExistenceGateAuditLine,
   formatFanoutAuditLine,
@@ -32,46 +23,31 @@ import {
   newServeRequestId,
   sanitizeAuditValue,
 } from '../domain/snapshot-serve-audit';
+import { buildInvalidSnapshotCard } from '../domain/snapshot-card.builder';
 import {
-  applyMetadataIdentity,
-  assembleProviderErrors,
-  buildInvalidSnapshotCard,
-  buildLiveSnapshotCard,
-  buildReplayedSnapshotCard,
-  mergeVenueAndPairCreatedAt,
-  sealSnapshotQuote,
-} from '../domain/snapshot-card.builder';
-import { SnapshotAggregatorService } from 'aggregators/application/snapshot-aggregator.service';
-import type { AggregationOutcome } from 'aggregators/application/snapshot-aggregator.service';
-import { AggregationPolicyPort } from 'aggregators/domain/aggregation-policy.port';
-import { LaunchpadDetectorService } from 'launchpad/application/launchpad-detector.service';
-import type { LaunchpadInfo } from 'launchpad/domain/launchpad-info';
-import { DexScreenerService } from 'provider/infrastructure/dexscreener';
-import { GeckoTerminalService } from 'provider/infrastructure/geckoterminal';
-import { BirdeyeService } from 'provider/infrastructure/birdeye';
+  DIRECT_FAST_PATH_DEADLINE_MS,
+  DirectFastPathService,
+} from './direct-fast-path.service';
+import { SingleflightService } from './singleflight.service';
 import {
-  toIsoPairCreatedAt,
-  type SnapshotVenue,
-} from '../domain/snapshot-venue';
+  AddressExistenceService,
+  type ExistenceProbeResult,
+} from './address-existence.service';
+import { SnapshotFanoutPipelineService } from './snapshot-fanout-pipeline.service';
+import { SnapshotReplayPersistenceService } from './snapshot-replay-persistence.service';
+import {
+  buildFastPathFinalizeInput,
+  SnapshotFinalizerService,
+  type FinalizeContext,
+  type FinalizeSnapshotInput,
+} from './snapshot-finalizer.service';
+
 export {
   dexscreenerPoolSide,
   nonEmptyTrimmed,
   toIsoPairCreatedAt,
 } from '../domain/snapshot-venue';
-import { SnapshotHistoryRepository } from '../infrastructure/snapshot-history.repository';
-import { SnapshotFdvAthService } from './snapshot-fdv-ath.service';
-import { SnapshotOhlcvDerivationService } from './snapshot-ohlcv-derivation.service';
-import { SnapshotFanoutPipelineService } from './snapshot-fanout-pipeline.service';
-import {
-  GECKO_HINT_LAUNCHPADS,
-  METADATA_IDENTITY_BUDGET_MS,
-  runTailCapped,
-  SNAPSHOT_PUMP_CURVE_TIMEOUT_MS,
-  SNAPSHOT_TAIL_CONCURRENCY,
-  SNAPSHOT_TAIL_EXTRA_TIMEOUT_MS,
-  SNAPSHOT_TAIL_LAUNCHPAD_TIMEOUT_MS_DEFAULT,
-  SnapshotTailEnrichmentService,
-} from './snapshot-tail-enrichment.service';
+export { SNAPSHOT_BONDING_CURVE_REPLAY_MAX_AGE_MS } from '../domain/snapshot-bonding-curve-replay';
 export {
   GECKO_HINT_LAUNCHPADS,
   METADATA_IDENTITY_BUDGET_MS,
@@ -80,295 +56,54 @@ export {
   SNAPSHOT_TAIL_CONCURRENCY,
   SNAPSHOT_TAIL_EXTRA_TIMEOUT_MS,
   SNAPSHOT_TAIL_LAUNCHPAD_TIMEOUT_MS_DEFAULT,
-};
-import {
-  deriveSnapshotNullReason,
-  SnapshotNullMetricsService,
-} from './snapshot-null-metrics.service';
-import { DevHoldingsPort } from '../../holders/domain/holdings.port';
-import { AssetResolverService } from 'asset-registry/application/asset-resolver.service';
-import { CircuitBreakerService } from 'shared/infrastructure/rate-limiter/application/circuit-breaker.service';
-import { snapshotBreakerKey } from 'shared/infrastructure/rate-limiter/domain/snapshot-breaker-key';
-import {
-  DIRECT_FAST_PATH_DEADLINE_MS,
-  DirectFastPathService,
-} from './direct-fast-path.service';
-import { DiscoveryCacheService } from './discovery-cache.service';
-import { OnchainSolanaReaderService } from 'provider/infrastructure/onchain/onchain-solana.reader';
-import { GoplusService } from 'provider/infrastructure/goplus';
-import { SingleflightService } from './singleflight.service';
-import { QuotaGovernorService } from './quota-governor.service';
-import {
-  isStaleTrioValid,
-  isTailDegraded,
-} from '../domain/snapshot-ttl-policy';
-import {
-  agingEscalationNote,
-  hasSnapshotIdentity,
-  isIdentitylessTokenShell,
-  SNAPSHOT_SWR_MIN_AGE_MS,
-  swrNowNote,
-} from '../domain/snapshot-latency';
-import {
-  AddressExistenceService,
-  type ExistenceProbeResult,
-} from './address-existence.service';
-import { PendingAgingService } from './pending-aging.service';
-import type { SnapshotHistoryRow } from '../infrastructure/snapshot-history.repository';
-import type { SnapshotFdvAth } from '../domain/snapshot-fdv-ath';
-import { SNAPSHOT_BONDING_CURVE_REPLAY_MAX_AGE_MS } from '../domain/snapshot-bonding-curve-replay';
-import { SNAPSHOT_EXTRAS_REPLAY_MAX_AGE_MS } from '../domain/snapshot-extras-replay';
+} from './snapshot-tail-enrichment.service';
+export { snapshotBreakerKey } from './snapshot-fanout-pipeline.service';
+
+interface ServeContext extends FinalizeContext {
+  readonly cacheKey: string;
+}
+
+const elapsedMs = (since: number): number =>
+  Math.round(performance.now() - since);
 
 /**
- * Replay freshness bound for the PERSISTED bonding curve (`rick-compact-
- * card` §10.16 replay follow-up): SWR-now + the stale-floor replay
- * serve `quote.bondingCurve` verbatim only while the ROW age is inside
- * this bound (env `SNAPSHOT_BONDING_CURVE_REPLAY_MAX_AGE_MS`, default
- * 600 000 = 10 min). Owner lives in
- * `snapshot/domain/snapshot-bonding-curve-replay.ts` (pure + spec'd);
- * re-exported here so the seam reads one import, same idiom as
- * `SNAPSHOT_PUMP_CURVE_TIMEOUT_MS`. A row past the bound serves
- * `null` → the FULL card (the curve may already have graduated).
- */
-export { SNAPSHOT_BONDING_CURVE_REPLAY_MAX_AGE_MS };
-
-// Breaker key namespace moved to
-// `shared/infrastructure/rate-limiter/domain/snapshot-breaker-key.ts`
-// (dexter plan todo 19b3): the registry failure relay and this gate
-// share ONE definition (the registry cannot import this service —
-// cycle). Re-exported here so existing spec imports keep working.
-export { snapshotBreakerKey };
-
-/**
- * AddressSnapshotService (Tramo 3, P45; canonical home todo 12, P50;
- * live aggregation todo-3 gap).
+ * Thin pipeline orchestrator for `apps/market-data/src/snapshot/` (R1).
  *
- * The absorbed token path: kind=token snapshots compose exactly what
- * the old token shell did (chain validation + supporting-provider
- * hints), now with a live parallel fan-out over the supporting
- * providers (first-non-null merge). Every other kind rides the same
- * shape — one snapshot per kind. Chain qualifier is mandatory: empty
- * chain throws, unknown chain 404s (never a silent null). `ready`
- * needs a single merged field; `pending` (all providers failed) names
- * every miss in `providerErrors`. Hot results are cached (30s TTL) and
- * every call persists one history row (P44). MANDATORY order
- * (todo 14, anti-ban): the cache is checked FIRST — a HIT returns
- * before any outbound budget is touched; the per-provider token
- * buckets gate fetchers ONLY on a miss. A denied bucket is an
- * explicit `providerErrors` entry, never a failed snapshot.
+ * Exclusively owns `CacheService` read/write policy, singleflight entry
+ * deduplication, SWR/existence/fast-path/fan-out serve routing,
+ * serve-audit log emission, and background refresh scheduling.
  */
 @Injectable()
 export class AddressSnapshotService {
   private readonly logger = new Logger(AddressSnapshotService.name);
-  /**
-   * Serve-stale bound (dexter plan todo 19b1): ready rows older than
-   * this never replay. Env `SNAPSHOT_STALE_MAX_AGE_HOURS`, default
-   * 24h (`SNAPSHOT_STALE_MAX_AGE_MS`). Read once at construction —
-   * no per-request config lookup on the hot path.
-   */
-  private readonly staleMaxAgeMs: number = resolveStaleMaxAgeMs(
-    process.env['SNAPSHOT_STALE_MAX_AGE_HOURS'],
-  );
-
-  /**
-   * In-flight background refresh (dexter plan todo 21a): the SWR
-   * serve's fan-out runs fire-and-forget, but specs flush it through
-   * `backgroundRefreshHandle()` before pinning downstream effects
-   * (day-calls, cache/history writes). Last-started handle; in-memory
-   * + reset-on-deploy (same class as the breaker/governor state).
-   */
   private refreshInFlight: Promise<void> | null = null;
 
   public constructor(
     private readonly catalog: ChainCatalogPort,
-    private readonly providers: ProviderRegistryService,
     private readonly kinds: AddressKindDetectorService,
-    private readonly aggregator: SnapshotAggregatorService,
-    private readonly history: SnapshotHistoryRepository,
-    @Optional()
-    @Inject(SNAPSHOT_QUOTE_PROVIDERS)
-    private readonly fetchers: ReadonlyArray<QuoteFetcher> | null,
-    // Union-typed param: `@Inject` is mandatory (design:paramtypes
-    // emits `Object` under strictNullChecks — same latent DI gap the
-    // `fastPath` comment below documents, and this lane's SWR refresh
-    // needs the real cache warm: todo 21a + the 30s SWR lower bound
-    // both assume "prod cache covers that range").
+    private readonly fanoutPipeline: SnapshotFanoutPipelineService,
+    private readonly replayPersistence: SnapshotReplayPersistenceService,
+    private readonly finalizer: SnapshotFinalizerService,
     @Optional()
     @Inject(CacheService)
-    private readonly cache: CacheService | null,
-    @Optional()
-    @Inject(RateLimiterPort)
-    private readonly outbound: RateLimiterPort | null = null,
-    @Optional()
-    @Inject(DevHoldingsPort)
-    private readonly devHoldings: DevHoldingsPort | null = null,
-    @Optional()
-    @Inject(AggregationPolicyPort)
-    private readonly policy: AggregationPolicyPort | null = null,
-    @Optional()
-    private readonly assets: AssetResolverService | null = null,
-    @Optional()
-    @Inject(LaunchpadDetectorService)
-    private readonly launchpad: LaunchpadDetectorService | null = null,
-    @Optional()
-    @Inject(DexScreenerService)
-    private readonly dexscreener: DexScreenerService | null = null,
-    @Optional()
-    @Inject(GeckoTerminalService)
-    private readonly geckoterminal: GeckoTerminalService | null = null,
-    @Optional()
-    private readonly nullMetrics: SnapshotNullMetricsService | null = null,
-    // Union-typed params emit `Object` metadata: `@Inject` is mandatory
-    // here, otherwise Nest resolves null even when registered.
+    private readonly cache: CacheService | null = null,
     @Optional()
     @Inject(DirectFastPathService)
     private readonly fastPath: DirectFastPathService | null = null,
-    // Breaker (dexter plan todo 29, 19b3): THE one gating path. The
-    // existing CircuitBreakerService (in-memory Map, constructed with
-    // its defaults: 5 consecutive failures -> 30s cool-off) is wired
-    // here; the registry `recordFailure` counters stay TELEMETRY-only
-    // (`listStatus` for the gateway, never a gate) — one way, never
-    // both. Memory store + reset-on-deploy ACCEPTED: a deploy wipes
-    // the failure counts, so a flapping provider gets a clean slate
-    // per deploy (documented, not hidden). Fail-open everywhere:
-    // `canExecute === false` SKIPS the fetcher (explicit
-    // `providerErrors` note), never throws, never blocks the card.
-    @Optional()
-    @Inject(CircuitBreakerService)
-    private readonly breaker: CircuitBreakerService | null = null,
-    // Discovery cache (dexter plan todo 30b): cache-first discovery
-    // with tripwire verification. Null in hand-built specs -> direct
-    // `getBestPairSummaryForChain` (byte-identical fallback).
-    @Optional()
-    @Inject(DiscoveryCacheService)
-    private readonly discoveryCache: DiscoveryCacheService | null = null,
-    // Metadata-identity reader (dexter plan todo 39): the post-merge
-    // last-resort leg. Same provider the fast path uses (module
-    // factory), `@Inject` mandatory on the union type. Null in
-    // hand-built specs -> identity-less quotes stay as they are.
-    @Optional()
-    @Inject(OnchainSolanaReaderService)
-    private readonly solanaReader: OnchainSolanaReaderService | null = null,
-    // Singleflight (dexter plan todo 41a): N-concurrent same-key
-    // snapshots collapse to ONE upstream run. Null in hand-built
-    // specs -> direct call-through, byte-identical.
     @Optional()
     @Inject(SingleflightService)
     private readonly singleflight: SingleflightService | null = null,
-    // Quota governor (dexter plan todo 41d): the ONE governor, read
-    // BEFORE the fan-out. Null in hand-built specs -> admit all.
-    @Optional()
-    @Inject(QuotaGovernorService)
-    private readonly governor: QuotaGovernorService | null = null,
-    // Keyed token-level OHLC fallback (dexter plan todo 55): fires ONLY
-    // when the Gecko pool route yields no candles (WENCAT class — no
-    // indexed pools at all). Null in hand-built specs -> gecko-only,
-    // byte-identical to pre-55.
-    @Optional()
-    @Inject(BirdeyeService)
-    private readonly birdeye: BirdeyeService | null = null,
-    // Existence gate (dexter plan todo 21b): a definitively dead
-    // address answers a differentiated `invalid` fast, BEFORE any
-    // provider fan-out. Null in hand-built specs -> gate skipped,
-    // byte-identical; DI specs override it (hermeticity: the real
-    // service would reach Alchemy/Solana RPC).
     @Optional()
     @Inject(AddressExistenceService)
     private readonly existence: AddressExistenceService | null = null,
-    // Pending aging (dexter plan todo 21d): consecutive-pending
-    // escalation to `invalid`. Null in hand-built specs -> pending
-    // stays pending, byte-identical (counter resets on deploy).
-    @Optional()
-    @Inject(PendingAgingService)
-    private readonly aging: PendingAgingService | null = null,
-    // GoPlus honeypot leg (dexter plan todo 71, Fase 1): keyless
-    // taxes-only adapter consumed by the snapshot tail (the `honeypot`
-    // extra). Null in hand-built specs -> leg absent (silence),
-    // byte-identical to pre-71. Appended LAST so positional hand-built
-    // ctors keep compiling.
-    @Optional()
-    @Inject(GoplusService)
-    private readonly goplus: GoplusService | null = null,
-    @Optional()
-    @Inject(SnapshotFdvAthService)
-    private readonly injectedFdvAth: SnapshotFdvAthService | null = null,
-    @Optional()
-    @Inject(SnapshotOhlcvDerivationService)
-    private readonly injectedOhlcvDerivation: SnapshotOhlcvDerivationService | null = null,
-    @Optional()
-    @Inject(SnapshotTailEnrichmentService)
-    private readonly injectedTailEnrichment: SnapshotTailEnrichmentService | null = null,
-    @Optional()
-    @Inject(SnapshotFanoutPipelineService)
-    private readonly injectedFanoutPipeline: SnapshotFanoutPipelineService | null = null,
-  ) {
-    this.fdvAthService =
-      this.injectedFdvAth ??
-      new SnapshotFdvAthService(this.history, this.geckoterminal);
-    this.ohlcvDerivationService =
-      this.injectedOhlcvDerivation ??
-      new SnapshotOhlcvDerivationService(
-        this.history,
-        this.geckoterminal,
-        this.birdeye,
-      );
-    this.tailEnrichmentService =
-      this.injectedTailEnrichment ??
-      new SnapshotTailEnrichmentService(
-        this.launchpad,
-        this.dexscreener,
-        this.geckoterminal,
-        this.discoveryCache,
-        this.devHoldings,
-        this.goplus,
-        this.solanaReader,
-      );
-    this.fanoutPipelineService =
-      this.injectedFanoutPipeline ??
-      new SnapshotFanoutPipelineService(
-        this.providers,
-        this.aggregator,
-        this.fetchers,
-        this.outbound,
-        this.policy,
-        this.breaker,
-        this.governor,
-      );
-  }
-
-  private readonly fdvAthService: SnapshotFdvAthService;
-  private readonly ohlcvDerivationService: SnapshotOhlcvDerivationService;
-  private readonly tailEnrichmentService: SnapshotTailEnrichmentService;
-  private readonly fanoutPipelineService: SnapshotFanoutPipelineService;
-
-  private async resolveAssetId(
-    chain: string,
-    address: string,
-    quote: { symbol: string | null; name: string | null },
-  ): Promise<string | null> {
-    if (this.assets === null || this.assets === undefined) {
-      return null;
-    }
-    try {
-      const found = await this.assets.resolve({ chain, contract: address });
-      return found.id;
-    } catch {
-      try {
-        const created = await this.assets.upsert({
-          chain,
-          contract: address,
-          symbol: quote.symbol,
-          name: quote.name,
-        });
-        return created.id;
-      } catch {
-        return null;
-      }
-    }
-  }
+  ) {}
 
   public breakerStates(): Record<string, string> {
-    return this.fanoutPipelineService.breakerStates();
+    return this.fanoutPipeline.breakerStates();
+  }
+
+  public backgroundRefreshHandle(): Promise<void> | null {
+    return this.refreshInFlight;
   }
 
   public async getSnapshot(
@@ -389,229 +124,137 @@ export class AddressSnapshotService {
       kindHint: input.kindHint,
       probe: input.probe ?? null,
     });
-    const kindMs = Math.round(performance.now() - entryStartedAt);
+    const kindMs = elapsedMs(entryStartedAt);
     const id = AddressIdVo.from(known.id, input.value, kind);
-    const supporting = this.fanoutPipelineService.listSupportingProviders(
-      known.id,
-    );
-    // Normalization IS `AddressIdVo` for case-insensitive EVM addresses.
-    // Solana Base58 addresses are case-sensitive: preserve raw trimmed case
-    // in the short-TTL cache/singleflight key so a wrong-case `invalid`
-    // verdict cannot poison the canonical mixed-case mint for 30s.
+    const supporting = this.fanoutPipeline.listSupportingProviders(known.id);
+    // Solana Base58 addresses are case-sensitive: preserve raw trimmed
+    // case in the short-TTL cache/singleflight key so a wrong-case
+    // `invalid` verdict cannot poison the canonical mixed-case mint.
     const cacheAddress =
       known.family === 'SOLANA' || known.id === 'solana'
         ? input.value.trim()
         : id.address;
     const cacheKey = `snapshot:${id.chain}:${cacheAddress}:${id.kind}`;
-    const run = (): Promise<AddressSnapshot> =>
-      this.getSnapshotInner({
-        knownId: known.id,
-        inputValue: input.value,
-        cacheKey,
-        kind,
-        id,
-        supporting,
-        kindMs,
-      });
-    // Singleflight at the `getSnapshot` entry (the single choke point
-    // every edge/batch caller funnels through): N concurrent same-key
-    // calls collapse to ONE upstream run.
-    if (this.singleflight !== null && this.singleflight !== undefined) {
-      return this.singleflight.run(cacheKey, run);
-    }
-    return run();
+    const ctx: ServeContext = {
+      knownId: known.id,
+      inputValue: input.value,
+      cacheKey,
+      kind,
+      id,
+      supporting,
+    };
+    const run = () => this.getSnapshotInner(ctx, kindMs);
+    return this.singleflight ? this.singleflight.run(cacheKey, run) : run();
   }
 
-  private async getSnapshotInner(args: {
-    readonly knownId: string;
-    readonly inputValue: string;
-    readonly cacheKey: string;
-    readonly kind: string;
-    readonly id: AddressIdVo;
-    readonly supporting: ReadonlyArray<string>;
-    readonly kindMs: number;
-  }): Promise<AddressSnapshot> {
+  private async getSnapshotInner(
+    ctx: ServeContext,
+    kindMs: number,
+  ): Promise<AddressSnapshot> {
     const startedAt = performance.now();
-    const { knownId, inputValue, cacheKey, kind, id, supporting, kindMs } =
-      args;
-    // Serve audit (`rick-compact-card` §10.20.7 T1): ONE id per serve,
-    // printed on each of the four existing lines so a capture can be
-    // reconstructed from logs alone.
+    const { knownId, inputValue, cacheKey, kind } = ctx;
+    const auditBase = () => ({
+      chain: knownId,
+      requestId,
+      requestedLabel,
+      servedAt: new Date().toISOString(),
+      totalMs: elapsedMs(startedAt),
+    });
     const requestId = newServeRequestId();
     const requestedLabel = sanitizeAuditValue(inputValue);
+
     if (this.cache) {
       const cached = await this.cache.get<AddressSnapshot>(cacheKey);
       if (cached !== null) {
-        // Metric only: a pre-deploy pending row served from cache.
-        // Post-deploy this must decay to 0 (nothing writes pending
-        // anymore) — a nonzero `cached` past deploy+60s is the alarm.
         if (cached.status === 'pending') {
-          this.nullMetrics?.record('cached');
+          this.replayPersistence.recordCachedPendingMetric();
         }
         return cached;
       }
     }
-    // SWR-now (dexter plan todo 21a): a warm `ready` history row within
-    // [numbers TTL, stale bound) serves IMMEDIATELY — the fan-out runs
-    // in background (deduped via singleflight under `refresh:<key>`).
-    // Never cached here; the next request re-serves SWR while the
-    // refresh is in flight and a successful refresh warms the cache.
+
     const swrStartedAt = performance.now();
-    const swr = await this.tryServeSwrNow({
-      knownId,
-      inputValue,
-      kind,
-      id,
-      supporting,
-    });
+    const swr = await this.replayPersistence.tryBuildSwrReplay(ctx);
     if (swr !== null) {
-      const swrMs = Math.round(performance.now() - swrStartedAt);
-      const refresh = this.startBackgroundRefresh({
-        knownId,
-        inputValue,
-        cacheKey,
-        kind,
-        id,
-        supporting,
-      });
+      const swrMs = elapsedMs(swrStartedAt);
+      const refresh = this.startBackgroundRefresh(ctx);
       this.logger.log(
         formatSwrNowAuditLine({
-          chain: knownId,
+          ...auditBase(),
           snapshot: swr,
           swrMs,
           refresh,
-          requestId,
-          requestedLabel,
-          servedAt: new Date().toISOString(),
-          totalMs: Math.round(performance.now() - startedAt),
         }),
       );
       return swr;
     }
-    // Existence gate (dexter plan todo 21b): a definitively dead address
-    // answers `invalid` BEFORE any provider fan-out (fast,
-    // differentiated, zero quota burn). Runs AFTER SWR-now (warm tokens
-    // never pay the probe) and ONLY for token/unknown kinds; every
-    // non-`missing` verdict fails open into the pipeline below.
+
     const existenceStartedAt = performance.now();
     const existence = await this.probeExistence(knownId, inputValue, kind);
-    const existenceMs = Math.round(performance.now() - existenceStartedAt);
+    const existenceMs = elapsedMs(existenceStartedAt);
     if (existence !== null && existence.verdict === 'missing') {
-      this.aging?.clear(id.key, kind);
-      const invalid = this.buildInvalidCard({
-        id,
-        supporting,
-        providerErrors: { existence: existence.reason },
+      const invalid = await this.serveInvalid(ctx, {
+        existence: existence.reason,
       });
-      await this.persistInvalid(invalid, cacheKey);
       this.logger.log(
         formatExistenceGateAuditLine({
-          chain: knownId,
+          ...auditBase(),
           snapshot: invalid,
           existenceMs,
-          requestId,
-          requestedLabel,
-          servedAt: new Date().toISOString(),
           kindMs,
-          totalMs: Math.round(performance.now() - startedAt),
         }),
       );
       return invalid;
     }
+
     const existenceLabel = existence === null ? 'skipped' : existence.verdict;
-    // Pre-fan-out preparation (policy order -> governor -> outbound gate
-    // -> breaker -> single retry) extracted for the background refresh
-    // (todo 21a): both serve paths run the SAME gate chain.
-    const prepared = this.fanoutPipelineService.prepareFetcherChain(
+    const prepared = this.fanoutPipeline.prepareFetcherChain(
       kind,
       knownId,
       inputValue,
     );
-    // Direct fast-path FIRST (todo 22 wire-up): the fan-out starts
-    // IMMEDIATELY (with the whole-run deadline, todo 21c) and the
-    // on-chain readers race a HARD deadline against it. Sane direct
-    // values serve at direct speed while the in-flight fan-out
-    // completes in background for the log-only tolerance check (no
-    // second run). ANY direct miss (no coverage, timeout, insane
-    // values) awaits the already-running fan-out — the fallback path
-    // below is byte-identical and pays ~zero direct penalty when the
-    // miss is fast (instant-null coverage).
-    const fanoutP = this.fanoutPipelineService.startFanout(
+    const fanoutP = this.fanoutPipeline.startFanout(
       knownId,
       inputValue,
       prepared.retried,
       prepared.halfOpenKey,
     );
-    // Bonding-curve state (`rick-compact-card` §10.16): fan-out-only
-    // leg, Solana token-kind only, optional-method guarded so hand-built
-    // reader stubs (every spec outside the real reader) skip it with
-    // zero reads. Rides its own budget; never throws. Started ONCE,
-    // concurrently with the fast path + fan-out. The abandoned-on-
-    // timeout promise is observed by the race below (`withTailBudget`),
-    // so no unhandled rejection is possible; on a FAST-PATH serve it is
-    // simply never awaited — it settles on its own inside the
-    // already-running background fan-out.
-    const curveP = this.tailEnrichmentService.startPumpCurve(
-      knownId,
-      kind,
-      inputValue,
-    );
+    const curveP = this.finalizer.startPumpCurve(knownId, kind, inputValue);
     const fastStartedAt = performance.now();
-    const fast =
-      this.fastPath === null
-        ? null
-        : await this.fastPath.tryResolve(
-            { chain: knownId, address: inputValue, kind },
-            DIRECT_FAST_PATH_DEADLINE_MS,
-          );
-    const directMs = Math.round(performance.now() - fastStartedAt);
+    const fast = this.fastPath
+      ? await this.fastPath.tryResolve(
+          { chain: knownId, address: inputValue, kind },
+          DIRECT_FAST_PATH_DEADLINE_MS,
+        )
+      : null;
+    const directMs = elapsedMs(fastStartedAt);
+    const rotationNotes = this.fastPath?.drainRotationNotes?.() ?? [];
+
+    const pathAudit = (snapshot: AddressSnapshot, tailMs: number) => ({
+      ...auditBase(),
+      snapshot,
+      directMs,
+      kindMs,
+      tailMs,
+      breakerSkipped: prepared.breakerSkipped.length,
+      governorShed: prepared.shedCount,
+      existenceLabel,
+      existenceMs,
+    });
+
     if (fast !== null) {
-      const built = await this.buildSnapshot({
-        knownId,
-        inputValue,
+      const built = await this.finalizeAndCache(
+        buildFastPathFinalizeInput(ctx, prepared, fast, rotationNotes),
         cacheKey,
-        kind,
-        id,
-        supporting,
-        outcome: fast.outcome,
-        launchpad: { resolved: true, value: fast.launchpad },
-        bondingCurve: fast.bondingCurve,
-        venue: {
-          resolved: true,
-          value: fast.venue,
-          pairCreatedAt: fast.pairCreatedAt,
-          // ATH-seed plumbing (todo 68): raw pair address + our side
-          // from the SAME discovery summary the fast path priced from.
-          pairAddress: fast.pairAddress,
-          pairSide: fast.pairSide,
-        },
-        skipDevHoldings: true,
-        skipHoneypot: true,
-        breakerSkipped: prepared.breakerSkipped,
-        breakerAdmitted: [],
-        governor: prepared.governor,
-        outcomeIsAggregate: false,
-      });
-      this.fanoutPipelineService.observeGovernor(built.snapshot.providerErrors);
+      );
+      this.fanoutPipeline.observeGovernor(built.snapshot.providerErrors);
       this.logger.log(
         formatFastPathAuditLine({
-          chain: knownId,
-          snapshot: built.snapshot,
-          directMs,
+          ...pathAudit(built.snapshot, built.tailMs),
           discoveryMs: fast.timings.discoveryMs,
-          kindMs,
-          tailMs: built.tailMs,
-          breakerSkipped: prepared.breakerSkipped.length,
-          governorShed: prepared.shedCount,
-          existenceLabel,
-          existenceMs,
-          requestId,
-          requestedLabel,
-          servedAt: new Date().toISOString(),
-          totalMs: Math.round(performance.now() - startedAt),
         }),
       );
-      this.fanoutPipelineService.compareToleranceInBackground(
+      this.fanoutPipeline.compareToleranceInBackground(
         fanoutP,
         knownId,
         inputValue,
@@ -619,82 +262,45 @@ export class AddressSnapshotService {
       );
       return built.snapshot;
     }
+
     const fanoutStartedAt = performance.now();
     const outcome = await fanoutP;
-    const fanoutMs = Math.round(performance.now() - fanoutStartedAt);
-    // Fan-out curve resolution (`rick-compact-card` §10.16): awaited
-    // ONLY on this branch. `TAIL_TIMEOUT` / a rejected or null read
-    // both degrade to `null` (fail-open — the card always serves).
-    const fanoutCurve =
-      await this.tailEnrichmentService.resolvePumpCurve(curveP);
-    const built = await this.buildSnapshot({
-      knownId,
-      inputValue,
-      cacheKey,
-      kind,
-      id,
-      supporting,
+    const fanoutMs = elapsedMs(fanoutStartedAt);
+    const built = await this.finalizer.finalizeFanout(
+      ctx,
+      prepared,
       outcome,
-      launchpad: { resolved: false, value: null },
-      bondingCurve: fanoutCurve,
-      venue: {
-        resolved: false,
-        value: null,
-        pairCreatedAt: null,
-        pairAddress: null,
-        pairSide: null,
-      },
-      skipDevHoldings: false,
-      skipHoneypot: false,
-      breakerSkipped: prepared.breakerSkipped,
-      breakerAdmitted: prepared.breakerAdmitted,
-      governor: prepared.governor,
-      outcomeIsAggregate: true,
-    });
-    this.fanoutPipelineService.observeGovernor(built.snapshot.providerErrors);
+      curveP,
+      rotationNotes,
+    );
+    await this.writeCacheIfEligible(cacheKey, built.snapshot);
+    this.fanoutPipeline.observeGovernor(built.snapshot.providerErrors);
     this.logger.log(
       formatFanoutAuditLine({
-        chain: knownId,
-        snapshot: built.snapshot,
-        directMs,
+        ...pathAudit(built.snapshot, built.tailMs),
         fanoutMs,
-        kindMs,
-        tailMs: built.tailMs,
-        breakerSkipped: prepared.breakerSkipped.length,
-        governorShed: prepared.shedCount,
-        existenceLabel,
-        existenceMs,
-        requestId,
-        requestedLabel,
-        servedAt: new Date().toISOString(),
-        totalMs: Math.round(performance.now() - startedAt),
       }),
     );
     return built.snapshot;
   }
 
-  /**
-   * Pre-fan-out preparation (dexter plan todo 21, extracted for the
-   * SWR background refresh): policy order -> governor tier-skip ->
-   * outbound token-bucket gate -> breaker skip -> single retry. The
-   * live serve and the refresh run the SAME gate chain — body moved
-   * verbatim from the pre-21 pipeline, no behavior change.
-   */
-  /**
-   * Existence probe wrapper (dexter plan todo 21b). Service-level kind
-   * gate: only `token` (a dead token ask) and `unknown` (identity-less
-   * ask) are probed; every other kind skips (log `existence=skipped`).
-   * Absent service (hand-built specs) -> null (skipped). Never throws;
-   * a null answer is the skip/fail-open marker, an answer object is a
-   * verdict (`exists` | `missing` | `unresolved`).
-   */
+  private async finalizeAndCache(
+    args: FinalizeSnapshotInput,
+    cacheKey: string,
+  ): Promise<{ readonly snapshot: AddressSnapshot; readonly tailMs: number }> {
+    const built = await this.finalizer.finalize(args);
+    await this.writeCacheIfEligible(cacheKey, built.snapshot);
+    return built;
+  }
+
   private async probeExistence(
     knownId: string,
     inputValue: string,
     kind: string,
   ): Promise<ExistenceProbeResult | null> {
-    if (this.existence === null || this.existence === undefined) return null;
-    if (kind !== 'token' && kind !== 'unknown') return null;
+    if (!this.existence || (kind !== 'token' && kind !== 'unknown')) {
+      return null;
+    }
     try {
       return await this.existence.probe(knownId, inputValue, kind);
     } catch {
@@ -702,675 +308,81 @@ export class AddressSnapshotService {
     }
   }
 
-  /**
-   * Invalid card (dexter plan todo 21b/21d): the shared builder for
-   * every `invalid` serve (existence hit or aging escalation) — all
-   * quote fields null, `assetId: null` (NO registry upsert), no
-   * `fdvAth`, `degraded: false`, `sources` as passed (empty on both
-   * paths: a dead address has no sources). The reason rides
-   * `providerErrors` (`existence` | `aging`). Persisted + cached by
-   * `persistInvalid` like a normal card (30s numbers TTL; the edge
-   * cache accepts it — only pending/stale bodies skip there).
-   */
-  private buildInvalidCard(args: {
-    readonly id: AddressIdVo;
-    readonly supporting: ReadonlyArray<string>;
-    readonly providerErrors: Record<string, string>;
-    readonly sources?: ReadonlyArray<string>;
-  }): AddressSnapshot {
-    return buildInvalidSnapshotCard(args);
+  private async serveInvalid(
+    ctx: ServeContext,
+    providerErrors: Record<string, string>,
+  ): Promise<AddressSnapshot> {
+    this.replayPersistence.clearAging(ctx.id.key, ctx.kind);
+    const invalid = buildInvalidSnapshotCard({
+      id: ctx.id,
+      supporting: ctx.supporting,
+      providerErrors,
+    });
+    await this.replayPersistence.saveInvalidHistory(invalid);
+    await this.writeCacheIfEligible(ctx.cacheKey, invalid);
+    return invalid;
   }
 
-  /**
-   * Persist + cache an invalid card (dexter plan todo 21b/21d): same
-   * directness as the normal `history.save` path — a store error is
-   * not swallowed here either (consistent with the ready path).
-   * Cache: 30s numbers TTL, same writer rule as a ready card (only
-   * pending/stale skip; invalid is a DEFINITIVE verdict, so caching
-   * it is honest — and it is what makes the second hit fast).
-   */
-  private async persistInvalid(
-    snapshot: AddressSnapshot,
+  private async writeCacheIfEligible(
     cacheKey: string,
+    snapshot: AddressSnapshot,
   ): Promise<void> {
-    await this.history.save({
-      key: snapshot.key,
-      chain: snapshot.chain,
-      address: snapshot.address,
-      kind: snapshot.kind,
-      status: snapshot.status,
-      quote: emptySnapshotQuote(),
-      sources: snapshot.sources,
-      providerErrors: snapshot.providerErrors,
-    });
-    if (this.cache) {
+    if (!this.cache) return;
+    if (
+      snapshot.status === 'invalid' ||
+      (snapshot.status === 'ready' &&
+        !snapshot.stale &&
+        !isIdentitylessTokenShell(snapshot))
+    ) {
       await this.cache.set(cacheKey, snapshot, SNAPSHOT_CACHE_TTL_SECONDS);
     }
   }
 
-  /**
-   * In-flight background-refresh flush handle (dexter plan todo 21a):
-   * the SWR serve's refresh is fire-and-forget on the wire, but specs
-   * (and future graceful-shutdown wiring) await it before pinning
-   * downstream effects. `null` when no refresh ever started.
-   */
-  public backgroundRefreshHandle(): Promise<void> | null {
-    return this.refreshInFlight;
-  }
-
-  /**
-   * SWR-now serve (dexter plan todo 21a). A recent `ready` history
-   * row serves without waiting for the fan-out when its age sits in
-   * [numbers TTL, stale bound): the 30s lower bound keeps pure
-   * pipeline semantics for fresh rows (prod cache covers that range;
-   * DI harnesses without a cache stay deterministic), the stale bound
-   * is the same 24h the stale floor uses (wider would serve rows the
-   * floor rejects).
-   *
-   * Card shape: `status: ready` + the stale trio from the row (ONLY
-   * after `isStaleTrioValid` — a corrupt row falls through to the
-   * pipeline, never a bit with no age), `launchpad`/`venue`/
-   * `pairCreatedAt` REPLAYED from the row under the same age-bound +
-   * structural-guard pattern as the curve (`snapshot-extras-replay.ts`;
-   * T5), `bondingCurve` replayed
-   * from the row ONLY while the row age is inside
-   * `SNAPSHOT_BONDING_CURVE_REPLAY_MAX_AGE_MS` (default 10 min) and
-   * the persisted object passes the structural guard — otherwise
-   * `null` (FULL card; see `snapshot-bonding-curve-replay.ts`),
-   * `honeypot` stays live-only (never persisted), `fdvAth` from existing
-   * history ONLY (no seed, zero network), `sources` copied from the
-   * row, `providerErrors` carrying the `swr-now` audit note (clean of
-   * the governor quota-trigger pattern by construction). NEVER cached
-   * (the refresh warms the cache on success); clears any aging
-   * streak (fresh data is being fetched).
-   */
-  private async tryServeSwrNow(args: {
-    readonly knownId: string;
-    readonly inputValue: string;
-    readonly kind: string;
-    readonly id: AddressIdVo;
-    readonly supporting: ReadonlyArray<string>;
-  }): Promise<AddressSnapshot | null> {
-    let row: SnapshotHistoryRow | null = null;
-    try {
-      row = await this.history.findLatestReady(
-        args.id.key,
-        args.kind,
-        this.staleMaxAgeMs,
-      );
-    } catch {
-      return null;
-    }
-    if (row === null) return null;
-    if (args.kind === 'token' && !hasSnapshotIdentity(row.quote)) {
-      return null;
-    }
-    const ageMs = Date.now() - Date.parse(row.createdAt);
-    if (!Number.isFinite(ageMs) || ageMs < SNAPSHOT_SWR_MIN_AGE_MS) {
-      return null;
-    }
-    if (!isStaleTrioValid(true, row.createdAt, ageMs)) return null;
-    let fdvAth: SnapshotFdvAth | null = null;
-    try {
-      fdvAth = (await this.history.findFdvAth(args.knownId, args.inputValue))
-        .ath;
-    } catch {
-      fdvAth = null;
-    }
-    this.aging?.clear(args.id.key, args.kind);
-    // Replayable live extras (`rick-compact-card` §10.20.7 T5): the
-    // three fields used to be hard-pinned to `null` here, so every SWR
-    // serve dropped the launchpad badge, the chain row and the pair
-    // age. They now come from the row through the SAME bound+guard
-    // pattern the curve uses. The spread goes AFTER `...row.quote` so
-    // the guard — not the persisted key — is the ONE winner (past the
-    // bound or corrupt → honest `null`).
-    return buildReplayedSnapshotCard({
-      id: args.id,
-      supporting: args.supporting,
-      rowQuote: row.quote,
-      rowSources: row.sources,
-      staleAsOf: row.createdAt,
-      staleAgeMs: ageMs,
-      degraded: false,
-      assetId: await this.resolveAssetId(
-        args.knownId,
-        args.inputValue,
-        row.quote,
-      ),
-      honeypot: null,
-      fdvAth,
-      providerErrors: { 'swr-now': swrNowNote(ageMs) },
-      bondingCurveReplayMaxAgeMs: SNAPSHOT_BONDING_CURVE_REPLAY_MAX_AGE_MS,
-      extrasReplayMaxAgeMs: SNAPSHOT_EXTRAS_REPLAY_MAX_AGE_MS,
-    });
-  }
-
-  /**
-   * Start the SWR background refresh (dexter plan todo 21a), deduped
-   * via `SingleflightService` under the SEPARATE `refresh:<cacheKey>`
-   * key (the serve key stays untouched for adherent callers). When a
-   * refresh is already in flight the fn is NEVER called (no second
-   * fan-out — the work was already started) and this call adheres to
-   * the existing run; the returned mode feeds the `swr-now` log.
-   * Always `.catch`-guarded: the refresh is fire-and-forget by design
-   * (failures are logged inside `runBackgroundRefresh`'s callers'
-   * happy path; nothing here may ever escape as an unhandled
-   * rejection).
-   */
-  private startBackgroundRefresh(args: {
-    readonly knownId: string;
-    readonly inputValue: string;
-    readonly cacheKey: string;
-    readonly kind: string;
-    readonly id: AddressIdVo;
-    readonly supporting: ReadonlyArray<string>;
-  }): 'started' | 'deduped' {
-    const refreshKey = `refresh:${args.cacheKey}`;
+  private startBackgroundRefresh(ctx: ServeContext): 'started' | 'deduped' {
+    const refreshKey = `refresh:${ctx.cacheKey}`;
     const sf = this.singleflight;
-    if (sf !== null && sf !== undefined) {
+    const track = (work: Promise<void>) => {
+      this.refreshInFlight = work.then(() => undefined).catch(() => undefined);
+    };
+    if (sf) {
       if (sf.has(refreshKey)) {
-        this.refreshInFlight = sf
-          .run(refreshKey, () => Promise.resolve())
-          .then(() => undefined)
-          .catch(() => undefined);
+        track(sf.run(refreshKey, () => Promise.resolve()));
         return 'deduped';
       }
-      this.refreshInFlight = sf
-        .run(refreshKey, () => this.runBackgroundRefresh(args))
-        .then(() => undefined)
-        .catch(() => undefined);
+      track(sf.run(refreshKey, () => this.runBackgroundRefresh(ctx)));
       return 'started';
     }
-    this.refreshInFlight = this.runBackgroundRefresh(args)
-      .then(() => undefined)
-      .catch(() => undefined);
+    track(this.runBackgroundRefresh(ctx));
     return 'started';
   }
 
-  /**
-   * Background refresh (dexter plan todo 21a): a REGULAR serve minus
-   * the SWR shortcut — existence gate first, then the full gated
-   * fan-out under the same deadline. No `observeGovernor` (the live
-   * request already observed the same provider errors — this avoids
-   * double-counting pressure). Refresh-pending is a TOTAL no-op
-   * (`outcome.allFailed` return BEFORE tail/derived/seed: zero
-   * side effects — with `allFailed` false `quoteFailed` is false
-   * downstream, so the stale floor and the aging escalator are
-   * unreachable and `buildSnapshot` needs no refresh flag). A ready
-   * refresh persists + caches exactly like a live serve; a
-   * definitive `missing` persists the invalid card.
-   */
-  private async runBackgroundRefresh(args: {
-    readonly knownId: string;
-    readonly inputValue: string;
-    readonly cacheKey: string;
-    readonly kind: string;
-    readonly id: AddressIdVo;
-    readonly supporting: ReadonlyArray<string>;
-  }): Promise<void> {
-    const { knownId, inputValue, cacheKey, kind, id, supporting } = args;
+  private async runBackgroundRefresh(ctx: ServeContext): Promise<void> {
+    const { knownId, inputValue, kind } = ctx;
     const existence = await this.probeExistence(knownId, inputValue, kind);
     if (existence !== null && existence.verdict === 'missing') {
-      this.aging?.clear(id.key, kind);
-      const invalid = this.buildInvalidCard({
-        id,
-        supporting,
-        providerErrors: { existence: existence.reason },
-      });
-      await this.persistInvalid(invalid, cacheKey);
+      await this.serveInvalid(ctx, { existence: existence.reason });
       return;
     }
-    const prepared = this.fanoutPipelineService.prepareFetcherChain(
+    const prepared = this.fanoutPipeline.prepareFetcherChain(
       kind,
       knownId,
       inputValue,
     );
-    // Bonding curve (`rick-compact-card` §10.16 replay follow-up): the
-    // refresh COMPUTES the curve with the SAME helper + budget the live
-    // serve uses (started BEFORE the fan-out so both run concurrently),
-    // so the persisted value follows graduation within one refresh
-    // cycle instead of hardcoding `null`.
-    const curveP = this.tailEnrichmentService.startPumpCurve(
-      knownId,
-      kind,
-      inputValue,
-    );
-    const outcome = await this.fanoutPipelineService.startFanout(
+    const curveP = this.finalizer.startPumpCurve(knownId, kind, inputValue);
+    const outcome = await this.fanoutPipeline.startFanout(
       knownId,
       inputValue,
       prepared.retried,
       prepared.halfOpenKey,
     );
-    if (outcome.allFailed) {
-      return;
-    }
-    await this.buildSnapshot({
-      knownId,
-      inputValue,
-      cacheKey,
-      kind,
-      id,
-      supporting,
+    if (outcome.allFailed) return;
+    const built = await this.finalizer.finalizeFanout(
+      ctx,
+      prepared,
       outcome,
-      launchpad: { resolved: false, value: null },
-      // Recomputed curve (NOT `null`): this row is what SWR-now /
-      // stale replays read back inside the replay freshness bound.
-      bondingCurve: await this.tailEnrichmentService.resolvePumpCurve(curveP),
-      venue: {
-        resolved: false,
-        value: null,
-        pairCreatedAt: null,
-        pairAddress: null,
-        pairSide: null,
-      },
-      skipDevHoldings: false,
-      skipHoneypot: false,
-      breakerSkipped: prepared.breakerSkipped,
-      breakerAdmitted: prepared.breakerAdmitted,
-      governor: prepared.governor,
-      outcomeIsAggregate: true,
-    });
-  }
-
-  /**
-   * Governor read (todo 41d): pressure evaluate + tier-skip at the
-   * single pre-fan-out point. Absent governor admits all (identity).
-   */
-  /**
-   * Snapshot tail: launchpad/venue/fdvAth/asset/dev/merge/persist/
-   * cache (moved verbatim from `getSnapshot` for the fast-path seam;
-   * the fallback call below passes `resolved: false` + `skipDevHoldings:
-   * false`, which reproduces the old inline behavior exactly).
-   */
-  private async buildSnapshot(args: {
-    readonly knownId: string;
-    readonly inputValue: string;
-    readonly cacheKey: string;
-    readonly kind: string;
-    readonly id: AddressIdVo;
-    readonly supporting: ReadonlyArray<string>;
-    readonly outcome: AggregationOutcome;
-    readonly launchpad: {
-      readonly resolved: boolean;
-      readonly value: LaunchpadInfo | null;
-    };
-    /**
-     * pump.fun bonding-curve handoff (`rick-compact-card` §10.16), same
-     * handoff anatomy as `launchpad`: the fast serve threads
-     * `fast.bondingCurve`, the fan-out serve threads its own resolved
-     * curve, and the background refresh recomputes it with the SAME
-     * helper (`startPumpCurve`). Only the invalid card pins `null`
-     * unconditionally. The value is sealed into the persisted
-     * `snapshot_history.quote` jsonb (replay follow-up 2026-10-30); a
-     * replay serves it back only inside
-     * `SNAPSHOT_BONDING_CURVE_REPLAY_MAX_AGE_MS`.
-     */
-    readonly bondingCurve: BondingCurveInfo | null;
-    readonly venue: {
-      readonly resolved: boolean;
-      readonly value: SnapshotVenue | null;
-      /**
-       * Raw best-pair creation ms handoff (dexter plan todo 63): the
-       * fast path threads `fast.pairCreatedAt` (already fetched with
-       * the discovery summary — zero extra calls); the fanout path
-       * passes `null` and the venue tail resolves its own. Converted
-       * ONCE below via `toIsoPairCreatedAt`.
-       */
-      readonly pairCreatedAt: number | null;
-      /**
-       * ATH-seed plumbing (dexter plan todo 68): raw best-pair address
-       * + our side, same handoff anatomy as `pairCreatedAt` (fast path
-       * threads both from its discovery summary; fanout passes nulls
-       * and the venue tail resolves them). Consumed ONLY by the
-       * one-shot ATH seed — never persisted, never on the wire.
-       */
-      readonly pairAddress: string | null;
-      readonly pairSide: 'base' | 'quote' | null;
-    };
-    readonly skipDevHoldings: boolean;
-    /**
-     * Fast-path honeypot skip (dexter plan todo 71): `true` ONLY on the
-     * fast-path serve (same rule as `skipDevHoldings` — the extras
-     * budget belongs to the 800ms serve). When the leg was otherwise
-     * runnable (mapped chain + kill-switch on + service present) the
-     * skip is named in `providerErrors['honeypot:fast-path']`; chains
-     * out of GoPlus scope stay silent (no call, no field, no note).
-     */
-    readonly skipHoneypot: boolean;
-    readonly breakerSkipped: ReadonlyArray<string>;
-    /**
-     * Names admitted through the breaker gate for THIS snapshot's
-     * aggregate. The fast path passes [] (its aggregate is still in
-     * flight in background — nobody observes it, same as the registry
-     * today).
-     */
-    readonly breakerAdmitted: ReadonlyArray<string>;
-    /** Governor shed note (todo 41d): merged into `providerErrors` as ONE auditable key, or null. */
-    readonly governor: {
-      readonly key: string;
-      readonly value: string;
-    } | null;
-    /**
-     * True only when `outcome` is the settled aggregate (fanout path).
-     * Gates the idle-success rule below: on the fast path the admitted
-     * fetchers may still be in flight, so a success there would be
-     * premature (it could close an open breaker with no real probe).
-     */
-    readonly outcomeIsAggregate: boolean;
-  }): Promise<{ readonly snapshot: AddressSnapshot; readonly tailMs: number }> {
-    const { knownId, inputValue, cacheKey, kind, id, supporting, outcome } =
-      args;
-    const tail = await this.tailEnrichmentService.resolveTailExtras({
-      chain: knownId,
-      address: inputValue,
-      kind,
-      idKey: id.key,
-      launchpad: args.launchpad,
-      venue: args.venue,
-      skipDevHoldings: args.skipDevHoldings,
-      skipHoneypot: args.skipHoneypot,
-      geckoLaunchpadHint: outcome.quote.geckoLaunchpadHint,
-    });
-    let { venue } = tail;
-    const {
-      launchpad,
-      pairCreatedAtMs,
-      pairAddress,
-      pairSide,
-      geckoPoolsAttempted,
-      devWallets,
-      devPctSupply,
-      devErrors,
-      honeypot,
-      lpLock,
-      tailNotes,
-      tailMs,
-    } = tail;
-    // OHLC-derived change (dexter plan todo 33): runs AFTER the tail,
-    // outside the 400ms tail budget (pool discovery + one OHLC call
-    // need seconds on throttled tiers — capping it would degrade the
-    // leg to near-always-null). Fires only when the merged quote has
-    // no native change, so healthy snapshots pay zero extra calls;
-    // gap-path snapshots (already slow/pending-bound) absorb the leg.
-    const derivedResolution =
-      await this.ohlcvDerivationService.resolveDerivedChange24h(
-        knownId,
-        inputValue,
-        outcome.quote.priceChange24h,
-        {
-          priceUsd: outcome.quote.priceUsd,
-          totalSupply: outcome.quote.totalSupply,
-          maxSupply: outcome.quote.maxSupply,
-        },
-        { key: id.key, kind },
-        {
-          geckoPoolsAttempted,
-          geckoFetcherMissed: outcome.errors['geckoterminal'] !== undefined,
-        },
-      );
-    const derivedChange24h = derivedResolution.change;
-    // Best-pair creation → ISO (todo 63 + plan todo 72): the ONE ms→ISO
-    // step, now AFTER the derivation because the venue pick harvested
-    // there can supply the fallback. DexScreener's pair keeps precedence;
-    // the picked pool fills only a null (zero extra calls), and the
-    // Gecko-only class stops reading honest `null`. The merged ms also
-    // anchors the ATH seed (below), so an ATH can never predate the pool.
-    const mergedVenueAndPair = mergeVenueAndPairCreatedAt({
-      venue,
-      pairCreatedAtMs,
-      market: derivedResolution.market,
-      tailNotes,
-    });
-    const mergedPairCreatedAtMs = mergedVenueAndPair.mergedPairCreatedAtMs;
-    const pairCreatedAt = toIsoPairCreatedAt(mergedPairCreatedAtMs);
-    venue = mergedVenueAndPair.venue;
-    const resolvedTailNotes = mergedVenueAndPair.tailNotes;
-    const sealedQuote = sealSnapshotQuote({
-      chain: knownId,
-      address: inputValue,
-      outcomeQuote: outcome.quote,
-      outcomeSources: outcome.sources,
-      derivedChange24h,
-      derivedSource: derivedResolution.source,
-      market: derivedResolution.market,
-      lpLock,
-      bondingCurve: args.bondingCurve,
-    });
-    for (const line of sealedQuote.debugLogs) {
-      this.logger.debug(line);
-    }
-    const quote: SnapshotQuote = sealedQuote.quote;
-    const sources = sealedQuote.sources;
-    // A derived change rescues an otherwise field-less aggregate: the
-    // snapshot carries one honest live field, so stale replay and the
-    // pending status both stand down for it.
-    const quoteFailed = outcome.allFailed && derivedChange24h === null;
-    // FDV ATH is strictly historical: read BEFORE the current row is
-    // persisted, so cold-start (no history) resolves null and the
-    // in-flight FDV is never substituted as ATH (spec-pinned).
-    //
-    // ONE-SHOT HISTORICAL SEED (dexter plan todo 68): the anti-masking
-    // guard is the `geckoterminal-ath-seed` MARKER on any row of this
-    // token — NOT `ath === null` (the todo-46 hour backfill already
-    // seeds candle rows before this read, so null would mask the seed
-    // forever). Marker absent -> ONE bounded attempt (`seedFdvAthHistory`,
-    // fail-open, negative-memo for definitive absences): it writes the
-    // peak day candle (`max(high) x supply`, stamped candle-open+1ms)
-    // BEFORE this read, so a first sight serves the historical ATH in
-    // the SAME response. Existing tokens get the same one-time attempt
-    // (owner decision 2026-10-18). The re-read is an indexed history
-    // read (no outbound, microseconds) and only runs when a row landed.
-    const fdvAth = await this.fdvAthService.resolveForLiveSnapshot({
-      key: id.key,
-      chain: knownId,
-      address: inputValue,
-      kind,
-      totalSupply: quote.totalSupply,
-      maxSupply: quote.maxSupply,
-      pairAddress,
-      pairSide,
-      pairCreatedAtMs: mergedPairCreatedAtMs,
-      liveFdvUsd: quote.fdvUsd,
-    });
-    this.fanoutPipelineService.recordProviderTelemetry({
-      sources,
-      outcomeErrors: outcome.errors,
-      breakerAdmitted: args.breakerAdmitted,
-      outcomeIsAggregate: args.outcomeIsAggregate,
-    });
-    const fastPathSkipNotes = this.tailEnrichmentService.buildFastPathSkipNotes(
-      {
-        chain: knownId,
-        kind,
-        skipDevHoldings: args.skipDevHoldings,
-        skipHoneypot: args.skipHoneypot,
-      },
+      curveP,
+      this.fastPath?.drainRotationNotes?.() ?? [],
     );
-    const providerErrors = assembleProviderErrors({
-      outcomeErrors: outcome.errors,
-      breakerSkipped: args.breakerSkipped,
-      governor: args.governor,
-      tailNotes: resolvedTailNotes,
-      rotationNotes:
-        this.fastPath !== null && this.fastPath !== undefined
-          ? (this.fastPath.drainRotationNotes?.() ?? [])
-          : [],
-      fastPathSkipNotes,
-      devErrors,
-    });
-    // Serve-stale floor (dexter plan todo 19b1, NO background
-    // refresh by design): the request that finds providers down
-    // replays the newest ready history row WITH the stale bit; the
-    // NEXT request retries providers naturally (stale is never
-    // cached, never re-persisted — see below). No cron/queue/timer/
-    // fire-and-forget exists on this path, so the stampede and
-    // unhandled-rejection classes are absent by construction.
-    if (quoteFailed && devWallets === null) {
-      const staleRow = await this.history.findLatestReady(
-        id.key,
-        kind,
-        this.staleMaxAgeMs,
-      );
-      if (
-        staleRow !== null &&
-        !isIdentitylessTokenShell({
-          kind,
-          status: 'ready',
-          ...staleRow.quote,
-        })
-      ) {
-        const staleAsOf = staleRow.createdAt;
-        const staleAgeMs = Date.now() - Date.parse(staleRow.createdAt);
-        // Trio guard (todo 41c `no-bit-without-age`): a corrupt row
-        // (unparseable timestamp) falls through to honest pending —
-        // never a bit with no age.
-        if (isStaleTrioValid(true, staleAsOf, staleAgeMs)) {
-          const stale = buildReplayedSnapshotCard({
-            id,
-            supporting,
-            rowQuote: staleRow.quote,
-            rowSources: staleRow.sources,
-            staleAsOf,
-            staleAgeMs,
-            degraded: isTailDegraded(providerErrors),
-            assetId: await this.resolveAssetId(
-              knownId,
-              inputValue,
-              staleRow.quote,
-            ),
-            honeypot,
-            fdvAth,
-            providerErrors,
-            liveExtras: { launchpad, venue, pairCreatedAt },
-            bondingCurveReplayMaxAgeMs:
-              SNAPSHOT_BONDING_CURVE_REPLAY_MAX_AGE_MS,
-            extrasReplayMaxAgeMs: SNAPSHOT_EXTRAS_REPLAY_MAX_AGE_MS,
-          });
-          this.aging?.clear(id.key, kind);
-          return { snapshot: stale, tailMs };
-        }
-      }
-      // Pending aging (dexter plan todo 21d): N consecutive pendings
-      // within the window escalate to a differentiated `invalid`
-      // instead of pending-forever. The entry is KEPT on escalation
-      // (further pendings re-escalate until fresh data — or a
-      // definitive existence verdict — clears it). Only pending
-      // serves record; the background refresh never does.
-      if (this.aging !== null && this.aging !== undefined) {
-        const verdict = this.aging.record(id.key, kind);
-        if (verdict.escalated) {
-          this.logger.log(
-            `pending-aging chain=${knownId} address=${inputValue} kind=${kind} ` +
-              `count=${verdict.count} escalated=true — serving invalid`,
-          );
-          const invalid = this.buildInvalidCard({
-            id,
-            supporting,
-            providerErrors: {
-              ...providerErrors,
-              aging: agingEscalationNote(
-                verdict.count,
-                this.aging.escalationWindowMs,
-              ),
-            },
-          });
-          await this.persistInvalid(invalid, cacheKey);
-          return { snapshot: invalid, tailMs };
-        }
-      }
-    }
-    // Identity provenance + metadata last resort (dexter plan todo
-    // 39): the fast path pins the source when IT names the token
-    // (kept verbatim — never re-derived here). Otherwise the merged
-    // quote decides: named by providers -> 'market'; unnamed Solana
-    // token -> ONE lazy metadata read (post-merge, so no provider
-    // data is ever shadowed; identity-less healthy path pays zero).
-    // A metadata hit fills symbol/name ONLY — supply/holders/price
-    // stay aggregator-owned (numbers N/A stay honest), and the card
-    // status is untouched (a market-less hit still reads `pending`).
-    const metadataIdentity =
-      outcome.quote.identityProvenance !== null &&
-      outcome.quote.identityProvenance !== undefined
-        ? null
-        : await this.tailEnrichmentService.resolveMetadataIdentity(
-            knownId,
-            kind,
-            inputValue,
-            quote,
-            providerErrors,
-          );
-    const resolvedQuote = applyMetadataIdentity(
-      quote,
-      outcome.quote.identityProvenance,
-      metadataIdentity,
-    );
-    const snapshot = buildLiveSnapshotCard({
-      id,
-      status: quoteFailed && devWallets === null ? 'pending' : 'ready',
-      assetId: await this.resolveAssetId(knownId, inputValue, resolvedQuote),
-      launchpad,
-      venue,
-      pairCreatedAt,
-      honeypot,
-      fdvAth,
-      supporting,
-      sources,
-      providerErrors,
-      resolvedQuote,
-      bondingCurve: args.bondingCurve,
-      devWallets,
-      devPctSupply,
-    });
-    // Fresh data is serving: any pending streak for this key ends
-    // (dexter plan todo 21d clear site; the aging-escalated invalid
-    // above deliberately does NOT clear — it re-escalates).
-    if (snapshot.status === 'ready') {
-      this.aging?.clear(id.key, kind);
-    }
-    await this.history.save({
-      key: snapshot.key,
-      chain: snapshot.chain,
-      address: snapshot.address,
-      kind: snapshot.kind,
-      status: snapshot.status,
-      quote: {
-        ...resolvedQuote,
-        devWallets,
-        devPctSupply,
-        // Replayable live extras (`rick-compact-card` §10.20.7 T5):
-        // the three values a SWR replay used to lose. Persisted in the
-        // SAME jsonb (no migration, no new column) and served back
-        // only inside the age bound — the curve’s exact pattern.
-        launchpad: snapshot.launchpad,
-        venue: snapshot.venue,
-        pairCreatedAt: snapshot.pairCreatedAt,
-      },
-      sources,
-      providerErrors,
-    });
-    if (
-      this.cache &&
-      snapshot.status !== 'pending' &&
-      !isIdentitylessTokenShell(snapshot)
-    ) {
-      // Robust-nulls (plan todo 19a): pending snapshots are NEVER
-      // cached — a cached pending shell freezes a transient miss for
-      // the full TTL (P12: `x-cache: HIT`, zero provider traffic).
-      // The store honors any TTL (`CachePort.set` takes `ttlSeconds`,
-      // in-memory applies it verbatim), so skip-write needs no
-      // short-TTL fallback. History still persists pending rows (19b
-      // SWR + fdvAth read them). Stale-served snapshots never reach
-      // this line (early return above: no re-persist, no cache write
-      // — the bound window never re-anchors and the next request
-      // retries providers).
-      await this.cache.set(cacheKey, snapshot, SNAPSHOT_CACHE_TTL_SECONDS);
-    }
-    if (snapshot.status === 'pending') {
-      this.nullMetrics?.record(
-        deriveSnapshotNullReason({ servedFromCache: false, providerErrors }),
-      );
-    }
-    return { snapshot, tailMs };
+    await this.writeCacheIfEligible(ctx.cacheKey, built.snapshot);
   }
 }

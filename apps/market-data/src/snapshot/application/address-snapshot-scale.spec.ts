@@ -1,6 +1,12 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { AddressSnapshotService } from './address-snapshot.service';
+import { SnapshotFanoutPipelineService } from './snapshot-fanout-pipeline.service';
+import { SnapshotTailEnrichmentService } from './snapshot-tail-enrichment.service';
+import { SnapshotOhlcvDerivationService } from './snapshot-ohlcv-derivation.service';
+import { SnapshotFdvAthService } from './snapshot-fdv-ath.service';
+import { SnapshotReplayPersistenceService } from './snapshot-replay-persistence.service';
+import { SnapshotFinalizerService } from './snapshot-finalizer.service';
 import { SnapshotAggregatorService } from 'aggregators/application/snapshot-aggregator.service';
 import { SnapshotHistoryRepository } from '../infrastructure/snapshot-history.repository';
 import { SingleflightService } from './singleflight.service';
@@ -60,28 +66,37 @@ function buildService(args: {
     set: jest.fn(async () => undefined),
   };
   const history = args.history ?? new SnapshotHistoryRepository();
+  const fanoutPipeline = new SnapshotFanoutPipelineService(
+    registry as never,
+    new SnapshotAggregatorService(),
+    args.fetchers,
+    null,
+    null,
+    null,
+    args.governor ?? null,
+  );
+  const tailEnrichment = new SnapshotTailEnrichmentService(
+    (args.launchpad ?? null) as never,
+  );
+  const ohlcvDerivation = new SnapshotOhlcvDerivationService(history);
+  const fdvAth = new SnapshotFdvAthService(history);
+  const replayPersistence = new SnapshotReplayPersistenceService(history);
+  const finalizer = new SnapshotFinalizerService(
+    fanoutPipeline,
+    tailEnrichment,
+    ohlcvDerivation,
+    fdvAth,
+    replayPersistence,
+  );
   const service = new AddressSnapshotService(
     catalog as never,
-    registry as never,
     kinds as never,
-    new SnapshotAggregatorService(),
-    history,
-    args.fetchers,
+    fanoutPipeline,
+    replayPersistence,
+    finalizer,
     cache as never,
     null,
-    null,
-    null,
-    null,
-    args.launchpad ?? null,
-    null,
-    null,
-    null,
-    null,
-    null,
-    null,
-    null,
     args.singleflight ?? null,
-    args.governor ?? null,
   );
   return { service, history, cache };
 }

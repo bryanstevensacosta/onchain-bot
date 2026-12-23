@@ -1,4 +1,10 @@
 import { AddressSnapshotService } from './address-snapshot.service';
+import { SnapshotFanoutPipelineService } from './snapshot-fanout-pipeline.service';
+import { SnapshotTailEnrichmentService } from './snapshot-tail-enrichment.service';
+import { SnapshotOhlcvDerivationService } from './snapshot-ohlcv-derivation.service';
+import { SnapshotFdvAthService } from './snapshot-fdv-ath.service';
+import { SnapshotReplayPersistenceService } from './snapshot-replay-persistence.service';
+import { SnapshotFinalizerService } from './snapshot-finalizer.service';
 import { SnapshotAggregatorService } from 'aggregators/application/snapshot-aggregator.service';
 import { SnapshotHistoryRepository } from '../infrastructure/snapshot-history.repository';
 import {
@@ -51,13 +57,28 @@ function buildService(
   const kinds = {
     detect: async () => 'token' as const,
   };
+  const fanoutPipeline = new SnapshotFanoutPipelineService(
+    registry as never,
+    new SnapshotAggregatorService(),
+    fetchers,
+  );
+  const tailEnrichment = new SnapshotTailEnrichmentService();
+  const ohlcvDerivation = new SnapshotOhlcvDerivationService(history);
+  const fdvAth = new SnapshotFdvAthService(history);
+  const replayPersistence = new SnapshotReplayPersistenceService(history);
+  const finalizer = new SnapshotFinalizerService(
+    fanoutPipeline,
+    tailEnrichment,
+    ohlcvDerivation,
+    fdvAth,
+    replayPersistence,
+  );
   const service = new AddressSnapshotService(
     catalog as never,
-    registry as never,
     kinds as never,
-    new SnapshotAggregatorService(),
-    history,
-    fetchers,
+    fanoutPipeline,
+    replayPersistence,
+    finalizer,
     cache as never,
   );
   return { service, history };

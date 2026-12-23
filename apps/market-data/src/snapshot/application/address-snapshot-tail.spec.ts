@@ -5,6 +5,12 @@ import {
   SNAPSHOT_TAIL_EXTRA_TIMEOUT_MS,
   SNAPSHOT_TAIL_LAUNCHPAD_TIMEOUT_MS_DEFAULT,
 } from './address-snapshot.service';
+import { SnapshotFanoutPipelineService } from './snapshot-fanout-pipeline.service';
+import { SnapshotTailEnrichmentService } from './snapshot-tail-enrichment.service';
+import { SnapshotOhlcvDerivationService } from './snapshot-ohlcv-derivation.service';
+import { SnapshotFdvAthService } from './snapshot-fdv-ath.service';
+import { SnapshotReplayPersistenceService } from './snapshot-replay-persistence.service';
+import { SnapshotFinalizerService } from './snapshot-finalizer.service';
 import { SNAPSHOT_HONEYPOT_TIMEOUT_MS_DEFAULT } from '../domain/snapshot-honeypot';
 import { SnapshotAggregatorService } from 'aggregators/application/snapshot-aggregator.service';
 import { SnapshotHistoryRepository } from '../infrastructure/snapshot-history.repository';
@@ -78,24 +84,35 @@ function buildService(delays: {
     recordFailure: jest.fn(),
   };
   const kinds = { detect: async () => 'token' as const };
-  const service = new AddressSnapshotService(
-    catalog as never,
+  const history = new SnapshotHistoryRepository();
+  const fanoutPipeline = new SnapshotFanoutPipelineService(
     providers as never,
-    kinds as never,
     new SnapshotAggregatorService(),
-    new SnapshotHistoryRepository(),
     [healthyFetcher('dexscreener')],
-    null,
-    null,
-    devHoldings as never,
-    null,
-    null,
+  );
+  const tailEnrichment = new SnapshotTailEnrichmentService(
     launchpad as never,
     dexscreener as never,
     null,
     null,
-    null,
-    null,
+    devHoldings as never,
+  );
+  const ohlcvDerivation = new SnapshotOhlcvDerivationService(history);
+  const fdvAth = new SnapshotFdvAthService(history);
+  const replayPersistence = new SnapshotReplayPersistenceService(history);
+  const finalizer = new SnapshotFinalizerService(
+    fanoutPipeline,
+    tailEnrichment,
+    ohlcvDerivation,
+    fdvAth,
+    replayPersistence,
+  );
+  const service = new AddressSnapshotService(
+    catalog as never,
+    kinds as never,
+    fanoutPipeline,
+    replayPersistence,
+    finalizer,
   );
   return { service, started };
 }

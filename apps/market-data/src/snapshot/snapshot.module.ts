@@ -46,6 +46,8 @@ import { SnapshotFdvAthService } from './application/snapshot-fdv-ath.service';
 import { SnapshotOhlcvDerivationService } from './application/snapshot-ohlcv-derivation.service';
 import { SnapshotTailEnrichmentService } from './application/snapshot-tail-enrichment.service';
 import { SnapshotFanoutPipelineService } from './application/snapshot-fanout-pipeline.service';
+import { SnapshotReplayPersistenceService } from './application/snapshot-replay-persistence.service';
+import { SnapshotFinalizerService } from './application/snapshot-finalizer.service';
 /**
  * SnapshotModule (Tramo 3, todo 12, P50; market-data restructure:
  * aggregation moved to AggregatorsModule — this module owns history
@@ -96,6 +98,8 @@ import { SnapshotFanoutPipelineService } from './application/snapshot-fanout-pip
     SnapshotOhlcvDerivationService,
     SnapshotTailEnrichmentService,
     SnapshotFanoutPipelineService,
+    SnapshotReplayPersistenceService,
+    SnapshotFinalizerService,
     SnapshotHistoryJanitorService,
     SnapshotHistoryRepository,
     SnapshotNullMetricsService,
