@@ -237,7 +237,7 @@ apps/market-data/
   src/address/           # HEXAGONAL (todo 12, P50; R1 owns chain/): domain/ (kind + AddressIdVo + probe port) + application/ (kind detector) + infrastructure/ (known-addresses seed) + chain/ (R1: catalog+probers moved from src/chain/ — domain/ + application/ports/ + infrastructure/ + ChainModule); aggregation lives in aggregators/ + snapshot/; root files are @deprecated compat re-exports
   src/chain/             # DEPRECATED (R1): compat re-exports only (`chain/*` alias resolves to `src/address/chain/*`)
   src/aggregators/       # NEW (R1): AggregatorsModule + domain/ (AggregationPolicyPort: ordered provider list from context — kind, chain, address, fields, quota state, account credits — + failover order data from provider/) + application/ (SnapshotAggregatorService merge, verbatim from snapshot/ + DefaultAggregationPolicyService: builder order kept, ccxt-first where covered, exhausted/zero-credit sunk last)
-  src/snapshot/          # HISTORY-ONLY (R1): SnapshotModule (imports Address+Chain+Provider+Holders+Aggregators) + domain/ (snapshot + quote types) + application/ (AddressSnapshotService pipeline orchestrator + janitor) + infrastructure/ (history entity + repository + migration); fetchers/merge moved out, old paths are @deprecated compat re-exports
+  src/snapshot/          # HISTORY-ONLY (R1): SnapshotModule (imports Address+Chain+Provider+Holders+Aggregators; imports/exports unchanged) + domain/ (snapshot + quote types + snapshot-card.builder.ts + venue helpers in snapshot-venue.ts + serve-audit formatters in snapshot-serve-audit.ts) + application/ (thin AddressSnapshotService orchestrator [388L, 9 deps, CacheService owner] + 6 private collaborators: SnapshotFanoutPipelineService, SnapshotTailEnrichmentService, SnapshotOhlcvDerivationService, SnapshotFdvAthService, SnapshotReplayPersistenceService, SnapshotFinalizerService + janitor) + infrastructure/ (history entity + repository + migration); fetchers/merge moved out, old paths are @deprecated compat re-exports
   src/token/             # DEPRECATED (P45): thin alias of AddressModule (token = kind=token path)
   src/chain/             # HEXAGONAL (todos 2+12, P50): domain/ (ChainInfo + STATIC_CHAINS, incl. logoUrl) + application/ (DetectChainService + ports/) + infrastructure/ (static catalog + probers); root files are @deprecated compat re-exports
   src/chain-logo/        # NEW (chain-logo resolver): domain/ (TrustWallet/CoinGecko id maps + placeholder PNG + logoUrl builder) + application/ (ChainLogoFetcherPort + ChainLogoService fetch-ONCE file store) + infrastructure/ (HttpChainLogoFetcher, global fetch, 8s timeout) + ChainLogoModule (ports only — HTTP lives in gateway/ per P43)
@@ -3322,3 +3322,73 @@ withholding both ways) + the updated
   Flap.sh (`0x867a…` `BUNNIES`), dead EVM (`0x37d4…`), Solana
   lowercase & canonical (`8e5vraak…` / `8e5vrAak…`), wrong-case cache
   isolation, and Robinhood (`0x3dDeEA…` `CLAWD`).
+
+## ADDRESS SNAPSHOT SERVICE DECOMPOSITION (2026-12-22)
+
+- **Orchestrator reduced:** `src/snapshot/application/address-snapshot.service.ts`
+  went from **3,172 lines** (25 constructor deps, 5 concrete infra
+  adapters, 14 instance fields) to **388 lines** (9 constructor deps,
+  **0** concrete infra adapters, 2 instance fields: `logger`,
+  `refreshInFlight`), preserving all 12 compatibility re-exports, the
+  public API (`getSnapshot`, `breakerStates`, `backgroundRefreshHandle`),
+  all 4 `serve-audit` log lines, and `SnapshotModule` `imports`/`exports`
+  byte-identical.
+- **Pure domain layer (`src/snapshot/domain/`, 0 `@nestjs/*`, 0 I/O):**
+  - `snapshot-venue.ts` — absorbed `toIsoPairCreatedAt`,
+    `nonEmptyTrimmed`, `dexscreenerPoolSide`.
+  - `snapshot-serve-audit.ts` — added `roundMs` and 4 pure formatters
+    (`formatSwrNowAuditLine`, `formatExistenceGateAuditLine`,
+    `formatFastPathAuditLine`, `formatFanoutAuditLine`).
+  - `snapshot-card.builder.ts` _(new)_ — `toBondingCurveInfo`
+    (structural `RawBondingCurveState`, no infra import),
+    `buildInvalidSnapshotCard`, unified `buildReplayedSnapshotCard`
+    (SWR-now + stale floor), `buildLiveSnapshotCard`,
+    `mergeVenueAndPairCreatedAt`, `sealSnapshotQuote` (returns pure
+    `debugLogs`), `clampFdvAth`, `applyMetadataIdentity`,
+    `assembleProviderErrors`.
+- **Six private application collaborators (`SnapshotModule.providers`, not exported):**
+  - `SnapshotFanoutPipelineService` (7 deps) — policy ordering,
+    single `this.governor.evaluate(` read point (tripwire updated in
+    `address-snapshot-scale.spec.ts`), outbound token bucket, breaker
+    gate + half-open single probe, single retry, fan-out deadline,
+    unified breaker-close telemetry, background tolerance check.
+  - `SnapshotTailEnrichmentService` (7 deps) — typed discriminated
+    `TailTaskResult` (eliminates 4 unsafe `as` casts) for launchpad,
+    venue, dev holdings, and GoPlus honeypot/LP lock + Gecko hint logs
+    - `dexscreener:side` note + fast-path skip notes + pump curve +
+      last-resort Solana metadata identity.
+  - `SnapshotOhlcvDerivationService` (3 deps) — OHLC 24h derivation,
+    Gecko → Birdeye ladder, `geckoPoolsAttempted` dedupe, fork-B market
+    harvesting, hourly backfill, and outright-vs-live anchor.
+  - `SnapshotFdvAthService` (2 deps) — historical FDV-ATH lookup,
+    one-shot Gecko `ohlcv/day` seed (6h definitive negative memo, 60s
+    HTTP 429 throttle memo, 2s fail-open budget, kill-switch), and
+    live max-only clamp. Public `seedFdvAthHistory` tested directly by
+    `address-snapshot-venue-market.spec.ts`.
+  - `SnapshotReplayPersistenceService` (4 deps, no `CacheService`, no
+    `SnapshotFdvAthService`) — `snapshot_history` read/write, SWR-now
+    and stale-floor replay, pending-aging escalation, asset-registry
+    resolution, and null-reason metrics.
+  - `SnapshotFinalizerService` (5 deps, no `CacheService`) —
+    post-outcome sequencing coordinator preserving the anti-masking
+    invariant (`fdvAth.resolveForLiveSnapshot` strictly BEFORE
+    `replayPersistence.saveLiveSnapshot`) plus `buildFastPathFinalizeInput`,
+    `buildFanoutFinalizeInput`, and `finalizeFanout` shared by live
+    fan-out and background refresh.
+- **Exclusive cache ownership:** `CacheService` stays exclusively in
+  `AddressSnapshotService` via `writeCacheIfEligible` using
+  `SNAPSHOT_CACHE_TTL_SECONDS` (caches `invalid` and non-stale
+  identity-bearing `ready`; skips `pending`, `stale`, and
+  identity-less token shells). Preserves `snapshot-ttl-policy.spec.ts`
+  and `address-snapshot-existence.spec.ts`.
+- **Latent DI parity note (Decision #1):** In
+  `SnapshotReplayPersistenceService`, `assets: AssetResolverService | null`
+  and `nullMetrics: SnapshotNullMetricsService | null` intentionally
+  keep `@Optional()` **without** `@Inject(...)` to match pre-refactor
+  runtime behavior under `strictNullChecks` + `emitDecoratorMetadata`
+  (NestJS DI resolves them to `null`; hand-built specs may still pass
+  stubs). Fixing that latent DI gap belongs in a dedicated PR with
+  `asset_registry` acceptance tests.
+- **Verified tally (2026-12-22):** `186/186` suites (`1,637/1,637`
+  tests) green, `tsc --noEmit` clean, `nest build` clean, ESLint clean
+  on all created/modified files.

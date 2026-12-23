@@ -7,6 +7,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Architectural decomposition of `AddressSnapshotService` (2026-12-22):**
+  reduced `src/snapshot/application/address-snapshot.service.ts` from
+  **3,172 lines** (25 constructor dependencies, 5 concrete provider
+  adapters, 14 instance fields) to **388 lines** (9 dependencies, 0
+  concrete provider adapters, 2 instance fields) without removing
+  functionality or altering HTTP contracts, Bounded Context ownership,
+  compatibility re-exports, or `SnapshotModule` `imports`/`exports`:
+  - **Domain layer (`src/snapshot/domain/`, pure, 0 `@nestjs/*`):**
+    moved `toIsoPairCreatedAt`, `nonEmptyTrimmed`, and
+    `dexscreenerPoolSide` into `snapshot-venue.ts`; added `roundMs` and
+    4 pure serve-audit line formatters into `snapshot-serve-audit.ts`
+    (with unit tests); added `snapshot-card.builder.ts` (+ spec)
+    unifying `invalid`, replayed (`SWR-now` + stale floor), and live
+    snapshot builders, quote sealing, venue/pair merge, ATH clamp,
+    metadata identity application, deterministic `providerErrors`
+    assembly, and structural `toBondingCurveInfo`.
+  - **Application collaborators (6 private providers inside
+    `SnapshotModule`, not exported):**
+    `SnapshotFanoutPipelineService`, `SnapshotTailEnrichmentService`
+    (discriminated `TailTaskResult` eliminating 4 unsafe `as` casts),
+    `SnapshotOhlcvDerivationService`, `SnapshotFdvAthService`,
+    `SnapshotReplayPersistenceService`, and `SnapshotFinalizerService`
+    (+ unit test suites for each).
+  - **Invariants preserved:** `CacheService` ownership stays exclusively
+    in `AddressSnapshotService` (`writeCacheIfEligible` using
+    `SNAPSHOT_CACHE_TTL_SECONDS`); FDV-ATH lookup/seed runs strictly
+    before `history.save`; `this.governor.evaluate(` single-read
+    tripwire updated to `snapshot-fanout-pipeline.service.ts`; latent
+    `@Optional()` without `@Inject` on `assets`/`nullMetrics` preserved
+    for strict runtime parity (documented for a dedicated fix PR).
+  - **Positional spec helpers updated (0 assertion changes):**
+    `aggregation`, `stale`, `outbound`, `pending-cache`, `breaker`,
+    `tail`, `rotation`, and `scale`; `address-snapshot-venue-market.spec.ts`
+    now invokes `SnapshotFdvAthService.seedFdvAthHistory` directly.
+  - **Verified:** `186/186` suites (`1,637/1,637` tests) green,
+    `tsc --noEmit` clean, `nest build` clean, ESLint clean on all
+    created/modified files.
+
 ### Added
 
 - **Serve audit — `requestId` + requested/served key + per-field `asOf`
