@@ -2,6 +2,7 @@ import { Test } from '@nestjs/testing';
 import { ConfigModule } from '@nestjs/config';
 import { SnapshotModule } from '../snapshot.module';
 import { AddressSnapshotService } from './address-snapshot.service';
+import { SnapshotFdvAthService } from './snapshot-fdv-ath.service';
 import { DirectFastPathService } from './direct-fast-path.service';
 import { AddressExistenceService } from './address-existence.service';
 import { GoplusService } from 'provider/infrastructure/goplus';
@@ -126,6 +127,7 @@ function solanaCandles(nowMs: number): unknown {
 
 async function buildService(options: HarnessOptions = {}): Promise<{
   readonly service: AddressSnapshotService;
+  readonly fdvAth: SnapshotFdvAthService;
 }> {
   const calls = options.calls;
   const gecko: Record<string, unknown> = {
@@ -188,7 +190,10 @@ async function buildService(options: HarnessOptions = {}): Promise<{
     .overrideProvider(DevHoldingsPort)
     .useValue({ resolve: async () => emptyDevHoldings() })
     .compile();
-  return { service: module.get(AddressSnapshotService) };
+  return {
+    service: module.get(AddressSnapshotService),
+    fdvAth: module.get(SnapshotFdvAthService),
+  };
 }
 
 describe('venue market fill (plan todo 72, fork B)', () => {
@@ -458,19 +463,9 @@ describe('ATH-seed 429 backoff (plan todo 72, P1)', () => {
     pairSide: 'base' as const,
   };
 
-  function seedFn(
-    service: AddressSnapshotService,
-  ): (args: typeof seedArgs) => Promise<number> {
-    return (
-      service as unknown as {
-        seedFdvAthHistory(args: typeof seedArgs): Promise<number>;
-      }
-    ).seedFdvAthHistory.bind(service);
-  }
-
   it('pauses the token for 60s after a 429 and resumes after the pause', async () => {
     const calls: Calls = { pools: 0, ohlcv: 0, day: 0 };
-    const { service } = await buildService({
+    const { fdvAth } = await buildService({
       chain: 'solana',
       calls,
       dayOhlcv: async () => {
@@ -482,7 +477,7 @@ describe('ATH-seed 429 backoff (plan todo 72, P1)', () => {
         );
       },
     });
-    const seed = seedFn(service);
+    const seed = fdvAth.seedFdvAthHistory.bind(fdvAth);
     const nowSpy = jest.spyOn(Date, 'now');
 
     nowSpy.mockReturnValue(1_700_000_000_000);
@@ -504,14 +499,14 @@ describe('ATH-seed 429 backoff (plan todo 72, P1)', () => {
 
   it('does not memoize non-429 transients (timeouts/5xx retry next request)', async () => {
     const calls: Calls = { pools: 0, ohlcv: 0, day: 0 };
-    const { service } = await buildService({
+    const { fdvAth } = await buildService({
       chain: 'solana',
       calls,
       dayOhlcv: async () => {
         throw new RetryableProviderError('geckoterminal', 'server', 0, 503);
       },
     });
-    const seed = seedFn(service);
+    const seed = fdvAth.seedFdvAthHistory.bind(fdvAth);
     const nowSpy = jest.spyOn(Date, 'now');
 
     nowSpy.mockReturnValue(1_700_000_000_000);

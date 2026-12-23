@@ -41,7 +41,6 @@ import {
   buildInvalidSnapshotCard,
   buildLiveSnapshotCard,
   buildReplayedSnapshotCard,
-  clampFdvAth,
   mergeVenueAndPairCreatedAt,
   sealSnapshotQuote,
   toBondingCurveInfo,
@@ -75,7 +74,6 @@ import {
   type SnapshotVenue,
 } from '../domain/snapshot-venue';
 export { dexscreenerPoolSide, nonEmptyTrimmed, toIsoPairCreatedAt };
-import { RetryableProviderError } from 'provider/domain/retryable-provider.error';
 import { launchpadInfo } from 'launchpad/domain/launchpad-table';
 import {
   deriveChange24hFromOhlcv,
@@ -90,15 +88,8 @@ import {
   OHLC_BACKFILL_SOURCE_BIRDEYE,
   OHLC_BACKFILL_WINDOW_MS,
 } from '../domain/snapshot-ohlcv-backfill';
-import {
-  AthSeedNegativeMemo,
-  AthSeedTransientBackoff,
-  buildFdvAthSeedRow,
-  resolveAthSeedDays,
-  resolveAthSeedEnabled,
-  SNAPSHOT_ATH_SEED_TIMEOUT_MS,
-} from '../domain/snapshot-ath-seed';
 import { SnapshotHistoryRepository } from '../infrastructure/snapshot-history.repository';
+import { SnapshotFdvAthService } from './snapshot-fdv-ath.service';
 import {
   deriveSnapshotNullReason,
   SnapshotNullMetricsService,
@@ -325,35 +316,6 @@ export class AddressSnapshotService {
   );
 
   /**
-   * ATH-seed kill-switch + window (dexter plan todo 68): read ONCE at
-   * construction (same pattern as `staleMaxAgeMs`). `SNAPSHOT_ATH_SEED_ENABLED`
-   * defaults ENABLED (only an explicit false-ish token disables);
-   * `SNAPSHOT_ATH_SEED_DAYS` defaults 90 (janitor retention) and is
-   * capped at 180 (GT's keyless public window).
-   */
-  private readonly athSeedEnabled: boolean = resolveAthSeedEnabled(
-    process.env['SNAPSHOT_ATH_SEED_ENABLED'],
-  );
-  private readonly athSeedDays: number = resolveAthSeedDays(
-    process.env['SNAPSHOT_ATH_SEED_DAYS'],
-  );
-  /**
-   * Bounded in-process negative memo (todo 68): DEFINITIVE absences
-   * (`[]`/404/401/400 — the day leg answered null) suppress re-fires
-   * for the pinned TTL; transient classes (429/5xx/timeout) are never
-   * remembered and retry next request. Resets on deploy (documented).
-   */
-  private readonly athSeedNegativeMemo = new AthSeedNegativeMemo();
-  /**
-   * 60s throttle memo (plan todo 72, P1): a 429-flavoured seed attempt
-   * is transient, so it never enters the 6h DEFINITIVE memo above —
-   * but re-firing it on every snapshot during a Gecko wall burns the
-   * card's one free quota unit. Separate map, separate TTL, same
-   * bounded/FIFO mechanics; resets on deploy.
-   */
-  private readonly athSeedTransientBackoff = new AthSeedTransientBackoff();
-
-  /**
    * Honeypot kill-switch (dexter plan todo 71): read ONCE at
    * construction (same pattern as `athSeedEnabled`). OFF ⇒ no call AND
    * no field (silence) — the leg is additive and fail-open, so
@@ -523,7 +485,16 @@ export class AddressSnapshotService {
     @Optional()
     @Inject(GoplusService)
     private readonly goplus: GoplusService | null = null,
-  ) {}
+    @Optional()
+    @Inject(SnapshotFdvAthService)
+    private readonly injectedFdvAth: SnapshotFdvAthService | null = null,
+  ) {
+    this.fdvAthService =
+      this.injectedFdvAth ??
+      new SnapshotFdvAthService(this.history, this.geckoterminal);
+  }
+
+  private readonly fdvAthService: SnapshotFdvAthService;
 
   /** In-flight half-open probe key (at most ONE globally — the single cheapest-fetcher probe). */
   private halfOpenProbeInFlight: string | null = null;
@@ -1172,124 +1143,6 @@ export class AddressSnapshotService {
       }
       return seeded;
     } catch {
-      return 0;
-    }
-  }
-
-  /**
-   * One-time historical FDV-ATH seed (dexter plan todo 68). Fires ONLY
-   * when `findFdvAth` reported the marker ABSENT (cold OR existing
-   * token — once per token) and every guard holds; at most ONE Gecko
-   * `ohlcv/day` call per request, wrapped in its own
-   * `SNAPSHOT_ATH_SEED_TIMEOUT_MS` budget so the card never waits past
-   * the pinned 2s. No throw ever escapes (fail-open total): 429/401/
-   * 404/[]/timeout all resolve to "no seed this time" and the card
-   * continues as-seen.
-   *
-   * Negative memo discipline: a DEFINITIVE absence (the day leg
-   * answered `null` — 404/401/400/empty, or a series with no seedable
-   * candle) is remembered for the pinned TTL; TRANSIENT classes
-   * (429/5xx/timeout — the leg THROWS `RetryableProviderError`, or the
-   * budget abandons the call) are NEVER remembered and retry on the
-   * next request.
-   *
-   * Guards (todo 68): kind=token, supported chain, non-empty pool id,
-   * KNOWN side, supply `total ?? max` finite > 0, and the pure builder
-   * re-checks candles (non-empty, sane high, ts <= now + inside the
-   * retention window). A fast-path EVM card carries no supply -> the
-   * supply guard answers 0 calls. Legacy hand-mocks without the new
-   * day method skip via the `typeof` guard (same precedent as
-   * `searchPools?.bind`), so every pre-68 spec stays byte-identical.
-   */
-  private async seedFdvAthHistory(args: {
-    readonly key: string;
-    readonly chain: string;
-    readonly address: string;
-    readonly kind: string;
-    readonly totalSupply: number | null;
-    readonly maxSupply: number | null;
-    readonly pairAddress: string | null;
-    readonly pairSide: 'base' | 'quote' | null;
-    /**
-     * Merged pair creation (ms epoch, todo 63 + plan todo 72): the
-     * builder clamps the seed stamp to it so a launch-day ATH never
-     * predates the pool. `null` keeps the candle-open stamp.
-     */
-    readonly pairCreatedAtMs: number | null;
-  }): Promise<number> {
-    if (!this.athSeedEnabled) return 0;
-    if (args.kind !== 'token') return 0;
-    if (!GECKO_SUPPORTED_CHAINS.includes(args.chain)) return 0;
-    const pool = (args.pairAddress ?? '').trim();
-    if (pool === '') return 0;
-    const side = args.pairSide;
-    if (side !== 'base' && side !== 'quote') return 0;
-    const supply = args.totalSupply ?? args.maxSupply;
-    if (typeof supply !== 'number' || !Number.isFinite(supply) || supply <= 0) {
-      return 0;
-    }
-    const gecko = this.geckoterminal;
-    if (gecko === null || gecko === undefined) return 0;
-    const getDay = gecko.getPoolOhlcvDay?.bind(gecko);
-    if (typeof getDay !== 'function') return 0;
-    const nowMs = Date.now();
-    if (this.athSeedNegativeMemo.has(args.key, nowMs)) return 0;
-    // 60s throttle pause (plan todo 72, P1): checked AFTER the 6h
-    // definitive memo (absence outranks pressure) and before any
-    // network. A pause never claims the token has no series.
-    if (this.athSeedTransientBackoff.has(args.key, nowMs)) return 0;
-    try {
-      const slug = GECKO_NETWORK_SLUGS[args.chain] ?? args.chain;
-      const raced = await withTailBudget(
-        getDay(slug, pool, side),
-        SNAPSHOT_ATH_SEED_TIMEOUT_MS,
-      );
-      if (raced === TAIL_TIMEOUT) {
-        // Abandoned, transient by definition: never memoized.
-        this.logger.debug(
-          `fdv-ath seed timeout chain=${args.chain} address=${args.address} ` +
-            `(budget ${SNAPSHOT_ATH_SEED_TIMEOUT_MS}ms) — fail-open, retry next request`,
-        );
-        return 0;
-      }
-      if (raced === null) {
-        this.athSeedNegativeMemo.remember(args.key, nowMs);
-        return 0;
-      }
-      const row = buildFdvAthSeedRow(
-        raced,
-        {
-          key: args.key,
-          chain: args.chain,
-          address: args.address,
-          kind: args.kind,
-          totalSupply: args.totalSupply,
-          maxSupply: args.maxSupply,
-          windowDays: this.athSeedDays,
-          poolCreatedAtMs: args.pairCreatedAtMs,
-        },
-        nowMs,
-      );
-      if (row === null) {
-        this.athSeedNegativeMemo.remember(args.key, nowMs);
-        return 0;
-      }
-      const saved = await this.history.saveSeeded(row);
-      if (saved === null) return 0;
-      this.logger.log(
-        `fdv-ath seed chain=${args.chain} address=${args.address} ` +
-          `pool=${pool} fdvUsd=${row.quote.fdvUsd} at=${row.createdAt}`,
-      );
-      return 1;
-    } catch (err) {
-      // Transient (429/5xx/timeout/network): fail-open. A 429 is the ONE
-      // class that earns a pause (plan todo 72, P1): it reports upstream
-      // PRESSURE, not absence, so it lands in the 60s transient memo —
-      // NEVER in the 6h definitive one. Timeouts/5xx keep the pre-72
-      // behavior (retry on the next request).
-      if (err instanceof RetryableProviderError && err.status === 429) {
-        this.athSeedTransientBackoff.remember(args.key, Date.now());
-      }
       return 0;
     }
   }
@@ -2614,30 +2467,18 @@ export class AddressSnapshotService {
     // the SAME response. Existing tokens get the same one-time attempt
     // (owner decision 2026-10-18). The re-read is an indexed history
     // read (no outbound, microseconds) and only runs when a row landed.
-    const athLookup = await this.history.findFdvAth(knownId, inputValue);
-    let fdvAth = athLookup.ath;
-    if (!athLookup.seeded) {
-      const seededRows = await this.seedFdvAthHistory({
-        key: id.key,
-        chain: knownId,
-        address: inputValue,
-        kind,
-        totalSupply: quote.totalSupply,
-        maxSupply: quote.maxSupply,
-        pairAddress,
-        pairSide,
-        pairCreatedAtMs: mergedPairCreatedAtMs,
-      });
-      if (seededRows > 0) {
-        fdvAth = (await this.history.findFdvAth(knownId, inputValue)).ath;
-      }
-    }
-    // Clamp ATH >= current, ONLY when reachable (todo 68; amended
-    // read-before-save rule below): an EXISTING ATH never displays
-    // below the in-flight FDV (max-only, never retrocedes) — a new
-    // peak being observed live. `ath === null` (cold-start, no seed)
-    // stays null: the clamp NEVER invents an ATH.
-    fdvAth = clampFdvAth(fdvAth, quote.fdvUsd);
+    const fdvAth = await this.fdvAthService.resolveForLiveSnapshot({
+      key: id.key,
+      chain: knownId,
+      address: inputValue,
+      kind,
+      totalSupply: quote.totalSupply,
+      maxSupply: quote.maxSupply,
+      pairAddress,
+      pairSide,
+      pairCreatedAtMs: mergedPairCreatedAtMs,
+      liveFdvUsd: quote.fdvUsd,
+    });
     const knownFetcherNames = new Set(
       this.providers.listProviders().map((provider) => provider.name),
     );
